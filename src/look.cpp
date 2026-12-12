@@ -342,7 +342,13 @@ void PaintGlass(Paint& g, const RectF& r, float radius, const Look& L, float hov
         // light glass: a whisper of shadow under the card so it lifts off the pale page
         g.Fill({ r.x, r.y + 1.5f, r.w, r.h }, radius, K(10));
     }
-    g.FillV(r, radius, fill, WithAlpha(fill, std::max(0, A(fill) - (L.light ? 40 : 4))));
+    // Dark glass fades by only 4 steps of alpha from top to bottom. Windows' gradient brush rounds the alpha
+    // and the colour of such a faint gradient at different rows, so the card came out in stripes (light
+    // and dark bands every few dozen pixels). A gradient that small can't be seen anyway: one even fill at
+    // its middle value looks the same and is perfectly smooth. Light glass fades by 40 steps, which stays.
+    int fade = L.light ? 40 : 4;
+    if (fade <= 8) g.Fill(r, radius, WithAlpha(fill, std::max(0, A(fill) - fade / 2)));
+    else g.FillV(r, radius, fill, WithAlpha(fill, std::max(0, A(fill) - fade)));
     g.StrokeV(r.Inset(0.5f), std::max(0.f, radius - 0.5f), L.edgeTop, L.edgeBottom, 1.f);
 }
 

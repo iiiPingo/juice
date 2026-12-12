@@ -889,7 +889,121 @@ void PaintPicker(Paint& g, const PanelModel& m, const Look& L, float s0, float v
 }
 }  // namespace
 
+namespace {
+// The page drawn once onto a see-through picture as tall as all of its content. Drawing over see-through
+// and then laying the result over the background gives the same pixels as drawing straight onto the
+// background (layering is associative), except the text, which is plain anti-aliased in the picture and
+// ClearType when drawn straight. So the kept picture is only used while the page is moving; the frame it
+// comes to rest on is drawn straight, as before.
+struct PanelCache {
+    std::unique_ptr<Image> layer;
+    std::wstring key;
+    float contentH = 0;
+    std::vector<Hit> hits;
+} g_panelCache;
+
+const long long kPanelCacheMaxBytes = 96ll << 20;
+
+std::wstring PanelKey(int w, const PanelModel& m, const Look& L, float s, const PanelVisual& v) {
+    std::wstring k = std::to_wstring(w) + L"|" + std::to_wstring(std::lround(s * 1000)) + L"|" + std::to_wstring(v.modelGen) + L"|" +
+                     std::to_wstring((int)L.mode) + L"|" + std::to_wstring(L.accent) + L"|" + std::to_wstring(L.card) + L"|" +
+                     std::to_wstring(L.text) + L"|" + std::to_wstring(L.canvasTop) + L"|" + (v.keyboard ? L"k" : L"-") + L"|" +
+                     v.pressed + L"|" + v.focused + L"|" + m.editing;
+    for (auto& [t, a] : v.hover) k += L"|h" + t + L"=" + std::to_wstring(std::lround(a * 1000));
+    for (auto& [t, a] : v.toggle) k += L"|t" + t + L"=" + std::to_wstring(std::lround(a * 1000));
+    return k;
+}
+
+// Makes the kept picture match this state. False when it can't be kept (too big).
+bool EnsurePanelCache(int w, const PanelModel& m, const Look& L, float s, PanelVisual& v) {
+    PanelCache& c = g_panelCache;
+    std::wstring key = PanelKey(w, m, L, s, v);
+    if (c.layer && c.key == key) return true;
+    c.layer.reset();
+    c.key.clear();
+    float contentH = PanelPage(m, L, (float)w, s, nullptr, nullptr, v);
+    int h = std::max(1, (int)std::ceil(contentH));
+    if ((long long)w * h * 4 > kPanelCacheMaxBytes) return false;
+    std::unique_ptr<Image> layer(new Image(w, h));
+    if (!layer->bmp) return false;
+    std::vector<Hit> hits;
+    {
+        Paint g(*layer, false);
+        PanelPage(m, L, (float)w, s, &g, &hits, v);
+    }
+    c.layer = std::move(layer);
+    c.key = key;
+    c.contentH = contentH;
+    c.hits = std::move(hits);
+    return true;
+}
+
+inline uint32_t Div255(uint32_t t) {
+    t += 128;
+    return (t + (t >> 8)) >> 8;
+}
+
+// dst = layer (premultiplied) over the opaque background, the layer shifted up by sy.
+void ComposePanel(Image& dst, const Image& bg, const Image& layer, int sy) {
+    int w = std::min(dst.w, std::min(bg.w, layer.w)), h = std::min(dst.h, bg.h);
+    for (int y = 0; y < h; y++) {
+        uint32_t* d = (uint32_t*)((uint8_t*)dst.px + (size_t)y * dst.stride);
+        const uint32_t* b = (const uint32_t*)((const uint8_t*)bg.px + (size_t)y * bg.stride);
+        int ly = y + sy;
+        if (ly < 0 || ly >= layer.h) {
+            memcpy(d, b, (size_t)w * 4);
+            continue;
+        }
+        const uint32_t* l = (const uint32_t*)((const uint8_t*)layer.px + (size_t)ly * layer.stride);
+        for (int x = 0; x < w; x++) {
+            uint32_t sp = l[x], a = sp >> 24;
+            if (a == 0) d[x] = b[x];
+            else if (a == 255) d[x] = sp;
+            else {
+                uint32_t bp = b[x], inv = 255 - a;
+                uint32_t r = ((sp >> 16) & 255) + Div255(((bp >> 16) & 255) * inv);
+                uint32_t gg = ((sp >> 8) & 255) + Div255(((bp >> 8) & 255) * inv);
+                uint32_t bb = (sp & 255) + Div255((bp & 255) * inv);
+                d[x] = 0xFF000000u | (std::min(255u, r) << 16) | (std::min(255u, gg) << 8) | std::min(255u, bb);
+            }
+        }
+    }
+}
+
+void PaintPanelChrome(Paint& g, Image& img, const Look& L, float s, PanelVisual& v, float contentH) {
+    RectF th = ScrollThumb((float)img.w, (float)img.h, contentH, v.scrollY, s);
+    if (th.h > 0) {
+        float hv = 0;
+        auto it = v.hover.find(L"scroll");
+        if (it != v.hover.end()) hv = it->second;
+        RectF r{ th.x + (1 - hv) * 2 * s, th.y, th.w - (1 - hv) * 2 * s, th.h };
+        g.Fill(r, r.w / 2, L.light ? Argb(70 + (int)(50 * hv), 0, 0, 0) : Argb(70 + (int)(60 * hv), 255, 255, 255));
+    }
+    if (!v.stats.empty()) {
+        RectF r{ 8 * s, img.h - 24 * s, img.w - 16 * s, 18 * s };
+        g.Fill({ r.x - 4 * s, r.y - 2 * s, Measure(v.stats, F(false, 11 * s)).w + 8 * s, r.h + 4 * s }, 5 * s, L.light ? Argb(200, 255, 255, 255) : Argb(170, 0, 0, 0));
+        TextOpts o;
+        o.ellipsis = false;
+        g.Text(v.stats, F(false, 11 * s), r, L.text, o);
+    }
+}
+}  // namespace
+
 void PaintPanel(Image& img, const PanelModel& m, const Look& L, float s, std::vector<Hit>& hits, PanelVisual& v, float& contentH) {
+    v.usedCache = false;
+    if (v.fast && !m.pick.open && m.editing.empty() && EnsurePanelCache(img.w, m, L, s, v)) {
+        PanelCache& c = g_panelCache;
+        contentH = c.contentH;
+        hits = c.hits;
+        float maxScroll = std::max(0.f, contentH - img.h);
+        v.scrollY = std::round(std::max(0.f, std::min(v.scrollY, maxScroll)));
+        ComposePanel(img, CachedCanvas(img.w, img.h, L), *c.layer, (int)v.scrollY);
+        v.hexBox = v.pickSV = v.pickHue = {};
+        v.usedCache = true;
+        Paint g(img, true);
+        PaintPanelChrome(g, img, L, s, v, contentH);
+        return;
+    }
     Paint g(img, true);
     g.Copy(CachedCanvas(img.w, img.h, L), 0, 0);
     // content is laid out in page coordinates and drawn shifted up by the (whole pixel) scroll position
@@ -905,15 +1019,16 @@ void PaintPanel(Image& img, const PanelModel& m, const Look& L, float s, std::ve
         return;
     }
     v.hexBox = v.pickSV = v.pickHue = {};
-    RectF th = ScrollThumb((float)img.w, (float)img.h, contentH, v.scrollY, s);
-    if (th.h > 0) {
-        float hv = 0;
-        auto it = v.hover.find(L"scroll");
-        if (it != v.hover.end()) hv = it->second;
-        RectF r{ th.x + (1 - hv) * 2 * s, th.y, th.w - (1 - hv) * 2 * s, th.h };
-        g.Fill(r, r.w / 2, L.light ? Argb(70 + (int)(50 * hv), 0, 0, 0) : Argb(70 + (int)(60 * hv), 255, 255, 255));
-    }
+    PaintPanelChrome(g, img, L, s, v, contentH);
 }
+
+void WarmPanelCache(int w, int h, const PanelModel& m, const Look& L, float s, PanelVisual& v) {
+    (void)h;
+    if (m.pick.open || !m.editing.empty()) return;
+    EnsurePanelCache(w, m, L, s, v);
+}
+
+void DropPanelCache() { g_panelCache = PanelCache(); }
 
 // ================================================================== right-click menu
 

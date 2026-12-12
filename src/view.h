@@ -72,6 +72,12 @@ struct PanelVisual {
     float scrollY = 0;
     gfx::RectF editBox;         // out: where the rename field sits (content coordinates)
     gfx::RectF hexBox, pickSV, pickHue;   // out: the picker's #RRGGBB field, square and hue strip (content coordinates)
+    // Scrolling: with fast set (only the scroll position is moving), the page is drawn once into a kept
+    // see-through picture and each frame just lays it over the background at the new offset.
+    bool fast = false;
+    unsigned modelGen = 0;      // changes whenever the model does, so the kept page picture is redrawn
+    bool usedCache = false;     // out: this frame came from the kept picture
+    std::wstring stats;         // debug frame timings, drawn in a corner when not empty
 };
 
 // Tags: "accent:<n>" with n = the number of presets is the "+" circle (custom colour). The picker's own
@@ -84,6 +90,10 @@ std::wstring CustomAccentTag();
 float PanelPage(const PanelModel& m, const Look& L, float width, float scale, gfx::Paint* g, std::vector<Hit>* hits, PanelVisual& v);
 // The whole window: page picture, content scrolled by v.scrollY, and the slim scroll bar when it scrolls.
 void PaintPanel(gfx::Image& img, const PanelModel& m, const Look& L, float scale, std::vector<Hit>& hits, PanelVisual& v, float& contentH);
+// Draws the kept page picture ahead of time (when idle), so the first frame of the next scroll is fast too.
+void WarmPanelCache(int w, int h, const PanelModel& m, const Look& L, float scale, PanelVisual& v);
+// Frees the kept page picture (window closed).
+void DropPanelCache();
 // The scroll bar's thumb for a viewport (empty when everything fits).
 gfx::RectF ScrollThumb(float viewW, float viewH, float contentH, float scrollY, float scale);
 

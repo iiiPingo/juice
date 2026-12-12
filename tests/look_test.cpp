@@ -192,6 +192,43 @@ int main() {
             CHECK(onlyPicker, "only the sheet takes clicks while it is open");
             CHECK(v.hexBox.w > 60 && v.pickSV.w > 100 && v.pickHue.h > 100, "sheet lays out its field, square and strip");
         }
+    // ---- scrolling from the kept page picture: same layout, same hits, the same pixels but for text edges ----
+    for (ThemeMode mode : { ThemeMode::Dark, ThemeMode::Light })
+        for (float s : { 1.0f, 1.5f }) {
+            PanelModel m = SampleModel();
+            Look L = MakeLook(mode, kJuiceGreen);
+            int vw = (int)(620 * s), vh = (int)(560 * s);
+            Image direct(vw, vh), fast(vw, vh);
+            std::vector<Hit> h1, h2;
+            PanelVisual v1, v2;
+            v1.scrollY = v2.scrollY = 200 * s;
+            v2.fast = true;
+            float c1 = 0, c2 = 0;
+            PaintPanel(direct, m, L, s, h1, v1, c1);
+            PaintPanel(fast, m, L, s, h2, v2, c2);
+            CHECK(v2.usedCache, "a scroll frame comes from the kept picture (scale %.1f)", s);
+            CHECK(!v1.usedCache, "a resting frame is drawn straight");
+            CHECK(std::fabs(c1 - c2) < 0.01f && v1.scrollY == v2.scrollY, "same content height and offset (%.1f vs %.1f)", c1, c2);
+            bool sameHits = h1.size() == h2.size();
+            for (size_t i = 0; sameHits && i < h1.size(); i++)
+                sameHits = h1[i].tag == h2[i].tag && std::fabs(h1[i].r.x - h2[i].r.x) < 0.01f && std::fabs(h1[i].r.y - h2[i].r.y) < 0.01f;
+            CHECK(sameHits, "same click targets while scrolling (scale %.1f)", s);
+            long differ = 0;
+            for (int y = 0; y < vh; y++)
+                for (int x = 0; x < vw; x++) {
+                    uint32_t a = direct.At(x, y), b = fast.At(x, y);
+                    int d = 0;
+                    for (int sh = 0; sh < 24; sh += 8) d = std::max(d, std::abs((int)((a >> sh) & 255) - (int)((b >> sh) & 255)));
+                    if (d > 2) differ++;
+                }
+            double share = (double)differ / ((double)vw * vh);
+            CHECK(share < 0.06, "kept picture matches the drawn page but for text edges (%.2f%% differ, scale %.1f)", share * 100, s);
+            v2.modelGen++;
+            PaintPanel(fast, m, L, s, h2, v2, c2);
+            CHECK(v2.usedCache, "a changed model redraws the kept picture");
+        }
+    DropPanelCache();
+
     for (ARGB c : { kJuiceGreen, Argb(255, 0x2E, 0xC4, 0xB6), Argb(255, 0xFF, 0x5C, 0x9E), Argb(255, 0x80, 0x80, 0x80), Argb(255, 0, 0, 0) }) {
         float h, sa, va;
         RgbToHsv(c, h, sa, va);

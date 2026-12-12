@@ -16,6 +16,7 @@ namespace {
 
 const wchar_t kClass[] = L"JuiceSettings";
 const UINT_PTR kAnimTimer = 1;
+const UINT_PTR kWarmTimer = 2;   // draws the kept page picture a moment after things settle
 
 struct State {
     HWND wnd = nullptr, edit = nullptr;
@@ -42,6 +43,15 @@ struct State {
     HWND hexEdit = nullptr;
     bool settingHex = false;     // our own SetWindowText: not the person typing
     std::wstring dragPick;       // "pick:sv" / "pick:hue" while the mouse drags in it
+    // animation clock
+    bool animOn = false;
+    bool othersMoving = false;   // a hover fade or a switch knob moved on the last step (not just the scroll)
+    LARGE_INTEGER lastStep{};
+    // [Juice] FrameStats=1 in settings.ini: frame timings in a corner and in the log
+    bool frameStats = false;
+    std::vector<double> frameEnds;   // seconds, last second of frames
+    double frameMsSum = 0, frameMsMax = 0, lastStatsLog = 0;
+    int frameCount = 0, cachedCount = 0;
 } g;
 
 std::wstring IniFile() { return DataDir() + L"\\settings.ini"; }
@@ -65,7 +75,30 @@ int ClientH() {
 
 float MaxScroll() { return std::max(0.f, g.contentH - ClientH()); }
 
-void StartAnim() { SetTimer(g.wnd, kAnimTimer, 16, nullptr); }
+double Now() {
+    static LARGE_INTEGER f{};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+
+// Starts the frame clock unless it is already running. Calling SetTimer again on a running timer restarts
+// its countdown, and a mouse wheel or touchpad sends far more than 60 messages a second, so 1.6.1 kept
+// pushing the next frame back for as long as the scrolling went on (the 10 fps). 10 ms rather than 16:
+// Windows rounds a timer up to its 15.6 ms tick, and 16 became 31 ms, about 32 frames a second at best.
+void StartAnim() {
+    if (!g.wnd || g.animOn) return;
+    g.animOn = true;
+    QueryPerformanceCounter(&g.lastStep);
+    KillTimer(g.wnd, kWarmTimer);
+    SetTimer(g.wnd, kAnimTimer, 10, nullptr);
+}
+
+void StopAnim() {
+    if (g.wnd) KillTimer(g.wnd, kAnimTimer);
+    g.animOn = false;
+}
 
 // The switches' real states; their knobs glide there (or jump with Smooth off).
 void UpdateToggleTargets() {
@@ -86,10 +119,18 @@ void UpdateToggleTargets() {
 bool StepAnim() {
     bool smooth = AppSmooth();
     bool moving = false;
+    // The easing factors were tuned per 16 ms frame; scaled by the real time since the last step, so the
+    // glides take the same time however often frames come.
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    double dtMs = g.lastStep.QuadPart ? (now.QuadPart - g.lastStep.QuadPart) * 1000.0 / f.QuadPart : 16.0;
+    g.lastStep = now;
+    float frames = (float)std::max(0.25, std::min(4.0, dtMs / 16.0));
     auto approach = [&](float& v, float t, float k) {
         if (!smooth || std::fabs(t - v) < 0.01f) v = t;
         else {
-            v += (t - v) * k;
+            v += (t - v) * (1 - std::pow(1 - k, frames));
             moving = true;
         }
     };
@@ -104,11 +145,12 @@ bool StepAnim() {
         moving |= smooth;
     }
     for (auto& [tag, t] : g.toggleTarget) approach(g.v.toggle[tag], t, 0.3f);
+    g.othersMoving = moving;
     g.scrollTarget = std::max(0.f, std::min(g.scrollTarget, MaxScroll()));
     float before = g.v.scrollY;
     if (!smooth || std::fabs(g.scrollTarget - g.v.scrollY) < 0.5f) g.v.scrollY = g.scrollTarget;
     else {
-        g.v.scrollY += (g.scrollTarget - g.v.scrollY) * 0.3f;
+        g.v.scrollY += (g.scrollTarget - g.v.scrollY) * (1 - std::pow(1 - 0.3f, frames));
         moving = true;
     }
     (void)before;
@@ -461,11 +503,34 @@ void PaintNow(HDC dc) {
     g.model.pick = g.pick;
     g.v.keyboard = g.keys.on;
     g.v.pressed = (!g.pressTag.empty() && g.pressTag == g.hoverTag) ? g.pressTag : L"";
+    // only the scroll position moving: the kept page picture, laid over the background at the new offset
+    bool scrolling = g.dragThumb || (g.animOn && std::fabs(g.scrollTarget - g.v.scrollY) >= 0.5f);
+    g.v.fast = scrolling && !g.othersMoving && g.editing.empty() && !g.pick.open;
+    double t0 = g.frameStats ? Now() : 0;
     float before = g.v.scrollY;
     PaintPanel(*g.cv.img, g.model, AppLook(), Scale(), g.hits, g.v, g.contentH);
     if (g.v.scrollY != before) g.scrollTarget = std::min(g.scrollTarget, MaxScroll());
     GdiFlush();
     BitBlt(dc, 0, 0, w, h, g.cv.dc, 0, 0, SRCCOPY);
+    if (g.frameStats) {
+        double t1 = Now(), ms = (t1 - t0) * 1000;
+        g.frameEnds.push_back(t1);
+        while (!g.frameEnds.empty() && g.frameEnds.front() < t1 - 1.0) g.frameEnds.erase(g.frameEnds.begin());
+        g.frameCount++;
+        g.frameMsSum += ms;
+        g.frameMsMax = std::max(g.frameMsMax, ms);
+        if (g.v.usedCache) g.cachedCount++;
+        if (t1 - g.lastStatsLog >= 1.0) {
+            if (g.frameCount > 1)
+                Log(L"Settings frames: %d fps, paint avg %.1f ms, max %.1f ms, %d of %d from the kept picture", (int)g.frameEnds.size(),
+                    g.frameMsSum / g.frameCount, g.frameMsMax, g.cachedCount, g.frameCount);
+            g.v.stats = Fmt(L"%d fps   paint %.1f ms avg, %.1f max   %s", (int)g.frameEnds.size(), g.frameMsSum / std::max(1, g.frameCount),
+                            g.frameMsMax, g.v.usedCache ? L"kept picture" : L"drawn");
+            g.lastStatsLog = t1;
+            g.frameCount = g.cachedCount = 0;
+            g.frameMsSum = g.frameMsMax = 0;
+        }
+    }
     if (!g.editing.empty()) PlaceEdit();
     if (g.pick.open) PlaceHex();
 }
@@ -610,6 +675,7 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.dragThumb) {
                 g.dragThumb = false;
                 SetHover(TagAt(x, y));
+                InvalidateRect(hwnd, nullptr, FALSE);   // the resting frame, drawn straight (ClearType text)
                 return 0;
             }
             std::wstring tag = g.pressTag;
@@ -725,8 +791,20 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return (LRESULT)g.editBrush;
         case WM_TIMER:
             if (wp == kAnimTimer) {
-                if (!StepAnim()) KillTimer(hwnd, kAnimTimer);
+                if (!StepAnim()) {
+                    StopAnim();
+                    SetTimer(hwnd, kWarmTimer, 250, nullptr);
+                }
+                // drawn now, not whenever Windows gets round to WM_PAINT (it waits until no other message is queued)
                 InvalidateRect(hwnd, nullptr, FALSE);
+                UpdateWindow(hwnd);
+            } else if (wp == kWarmTimer) {
+                KillTimer(hwnd, kWarmTimer);
+                if (!g.animOn && g.cv.img) {
+                    g.model.editing = g.editing;
+                    g.model.pick = g.pick;
+                    WarmPanelCache(ClientW(), ClientH(), g.model, AppLook(), Scale(), g.v);
+                }
             }
             return 0;
         case WM_CLOSE:
@@ -734,7 +812,9 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            KillTimer(hwnd, kAnimTimer);
+            StopAnim();
+            KillTimer(hwnd, kWarmTimer);
+            DropPanelCache();
             g.edit = nullptr;   // destroyed with the window
             g.editing.clear();
             g.hexEdit = nullptr;
@@ -800,6 +880,7 @@ void PanelOpen(const std::wstring& renameKey) {
         if (!g.wnd) return;
         g.model = BuildPanelModel();
         g.v.toggle.clear();
+        g.frameStats = GetPrivateProfileIntW(L"Juice", L"FrameStats", 0, IniFile().c_str()) != 0;
         UpdateToggleTargets();
         ApplyFrame();   // before it shows: no white title bar first
         ShowWindow(g.wnd, SW_SHOWNORMAL);
@@ -822,6 +903,7 @@ void PanelOpen(const std::wstring& renameKey) {
 void PanelRefresh() {
     if (!g.wnd) return;
     g.model = BuildPanelModel();
+    g.v.modelGen++;
     if (!g.editing.empty()) {
         bool still = false;
         for (auto& d : g.model.devices) still |= d.key == g.editing;
