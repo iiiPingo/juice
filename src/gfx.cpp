@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 #ifdef _WIN32
 #define GDIPAPI __stdcall
@@ -388,7 +389,8 @@ Paint::Paint(Image& img, bool clearType) {
     GdipSetPixelOffsetMode(h, 2);      // high quality (pixel centres at .5)
     GdipSetInterpolationMode(h, 7);    // high quality bicubic
     GdipSetCompositingQuality(h, 2);   // high quality
-    GdipSetTextRenderingHint(h, clearType ? 5 : 4);   // ClearType on opaque pictures, plain anti-alias on see-through ones
+    hint = clearType ? 5 : 4;
+    GdipSetTextRenderingHint(h, hint);   // ClearType on opaque pictures, plain anti-alias on see-through ones
 }
 
 Paint::~Paint() {
@@ -504,6 +506,72 @@ void Paint::Bezier(float x1, float y1, float x2, float y2, float x3, float y3, f
     GdipDeletePen(pen);
 }
 
+
+// Where a line's letters really start and end, drawn left-aligned from x = 0 with the same font and
+// rendering hint the picture uses. GDI+ centres by advance widths, which include the side bearings
+// and, on Windows with grid fitting, hinted widths, so its centring can sit a pixel or two off the
+// letters. Measuring the ink on the real renderer keeps centred words in the middle on any system.
+namespace {
+struct Ink {
+    float l = 0, r = 0;
+    bool ok = false;
+};
+
+Ink InkSpan(const std::wstring& t, const std::u16string& u, Font& f, int hint) {
+    static std::unordered_map<std::u16string, Ink> cache;
+    std::u16string key = u;
+    key += u'\x1f';
+    for (char c : std::to_string((int)std::lround(f.px * 100)) + (f.bold ? "b" : "m") + std::to_string(hint)) key += (char16_t)c;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    Ink ink;
+    float adv = Measure(t, f).w;
+    const int pad = (int)std::ceil(f.px) + 8;
+    int W = (int)std::ceil(adv) + pad * 2, Hh = (int)std::ceil(f.px * 3) + 8;
+    if (W > 8000) return ink;
+    Image img(W, Hh);
+    H g = nullptr;
+    GdipGetImageGraphicsContext(img.bmp, &g);
+    if (g) {
+        GdipGraphicsClear(g, Argb(255, 0, 0, 0));   // opaque, so ClearType draws as it does on screen
+        GdipSetSmoothingMode(g, 4);
+        GdipSetPixelOffsetMode(g, 2);
+        GdipSetTextRenderingHint(g, hint);
+        TextOpts o;
+        o.vcenter = false;
+        o.ellipsis = false;
+        H fmt = Format(o, false);
+        H b = nullptr;
+        GdipCreateSolidFill(Argb(255, 255, 255, 255), &b);
+        GpRectF lr{ (REAL)pad, 0, (REAL)(W - pad), (REAL)Hh };
+        GdipDrawString(g, u.c_str(), (int)u.size(), f.h, &lr, fmt, b);
+        GdipDeleteBrush(b);
+        GdipDeleteStringFormat(fmt);
+        GdipDeleteGraphics(g);
+        int first = -1, last = -1, firstA = 0, lastA = 0;
+        for (int x = 0; x < img.w; x++) {
+            int mx = 0;
+            for (int y = 0; y < img.h; y++) {
+                uint32_t p = img.At(x, y);
+                mx = std::max(mx, (int)std::max({ (p >> 16) & 255u, (p >> 8) & 255u, p & 255u }));
+            }
+            if (mx > 8) {
+                if (first < 0) first = x, firstA = mx;
+                last = x, lastA = mx;
+            }
+        }
+        if (first >= 0) {
+            ink.l = first + 1 - firstA / 255.f - pad;
+            ink.r = last + lastA / 255.f - pad;
+            ink.ok = true;
+        }
+    }
+    if (cache.size() > 1024) cache.clear();
+    cache[key] = ink;
+    return ink;
+}
+}  // namespace
+
 void Paint::Text(const std::wstring& s, Font& f, const RectF& r, ARGB c, const TextOpts& o) {
     if (s.empty() || !f.h || r.w <= 0) return;
     std::wstring t = s;
@@ -513,6 +581,9 @@ void Paint::Text(const std::wstring& s, Font& f, const RectF& r, ARGB c, const T
     plain.ellipsis = false;
     bool optical = o.vcenter && !o.wrap && f.capMid > 0;
     if (optical) plain.vcenter = false;   // placed by hand below: the capitals' middle on the box's middle
+    Ink ink;
+    if (!o.wrap && o.align == Align::Center) ink = InkSpan(t, u, f, hint);
+    if (ink.ok) plain.align = Align::Left;   // placed by hand below: the letters' middle on the box's middle
     H fmt = Format(plain, false);
     H b = Brush(c);
     GpRectF lr{ r.x, r.y, r.w, r.h };
@@ -520,7 +591,10 @@ void Paint::Text(const std::wstring& s, Font& f, const RectF& r, ARGB c, const T
         lr.Y = std::round(r.CY() - f.capMid);   // whole pixels: the rasteriser may snap the baseline anyway
         lr.Height = std::max(r.h, f.px * 2);
     }
-    if (!o.wrap) {
+    if (ink.ok) {
+        lr.X = std::round(r.CX() - (ink.l + ink.r) / 2);   // whole pixels, as the probe was drawn
+        lr.Width = std::max(r.w, ink.r) + f.px * 2;
+    } else if (!o.wrap) {
         // one line: let it run past the box rather than vanish when the box is a hair too small
         lr.Width = r.w + f.px;
         if (o.align == Align::Right) lr.X -= f.px;

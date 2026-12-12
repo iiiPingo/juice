@@ -133,6 +133,7 @@ public:
     void ClipRect(const RectF& r);
     void NoClip();
     void* h = nullptr;
+    int hint = 4;   // text rendering hint in use (4 anti-alias, 5 ClearType)
 };
 
 // Text size on one line (maxW <= 0) or wrapped to maxW.
