@@ -5,8 +5,8 @@
 202 RCDATA "fonts/Lexend-Bold.ttf"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "juice.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,5,0,0
-PRODUCTVERSION 1,5,0,0
+FILEVERSION 1,6,0,0
+PRODUCTVERSION 1,6,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -16,8 +16,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "Juice - battery levels for your wireless devices"
       VALUE "ProductName", "Juice"
-      VALUE "FileVersion", "1.5.0"
-      VALUE "ProductVersion", "1.5.0"
+      VALUE "FileVersion", "1.6.0"
+      VALUE "ProductVersion", "1.6.0"
       VALUE "OriginalFilename", "Juice.exe"
     END
   END

@@ -1148,7 +1148,7 @@ PanelModel BuildPanelModel() {
     m.zoom = g_set.zoom;
     m.iconStyle = g_set.iconStyle;
     m.alertAt = g_set.alertAt;
-    m.version = L"1.5.0";
+    m.version = L"1.6.0";
     return m;
 }
 
