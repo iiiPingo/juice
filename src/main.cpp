@@ -37,21 +37,15 @@ enum : UINT_PTR {
     TIMER_RESUME = 3,
     TIMER_PROMOTE = 4,
     TIMER_SAVEPOS = 5,
+    TIMER_EASE = 6,          // the widget's bars glide to a new level (Smooth on)
 };
 enum : UINT {
-    IDM_WIDGET = 100,
+    IDM_OPEN = 100,
+    IDM_WIDGET,
     IDM_ONTOP,
-    IDM_AUTOSTART,
     IDM_REFRESH,
     IDM_DIAG,
     IDM_EXIT,
-    IDM_STYLE_SYMBOL,
-    IDM_STYLE_NUMBER,
-    IDM_NAMES,
-    IDM_THEME_DARK,   // + ThemeMode: dark, oled, light
-    IDM_THEME_OLED,
-    IDM_THEME_LIGHT,
-    IDM_ALERT_OFF = 200,  // 200 + percent
     IDM_DEVICE = 1000,    // 1000 + 3 x device: hide / show, rename, original name
 };
 const UINT kPlaceholderIcon = 1;
@@ -71,6 +65,19 @@ struct Settings {
     int iconStyle = 0;  // 0 = device symbol + ring, 1 = number
     bool showNames = false;  // device names in the widget
     ThemeMode theme = ThemeMode::Dark;  // Theme=dark | oled | light
+    gfx::ARGB accent = kJuiceGreen;     // Accent=#RRGGBB (Minibar's Apply to all writes it too)
+    int zoom = 100;                     // Zoom=80..150: the widget and the Settings window
+    bool smooth = true;                 // Smooth=1: bars and switches glide
+    void LoadLook() {
+        // Only these two come from Minibar's "Apply to all apps"; the rest of the file stays as Juice holds it.
+        wchar_t th[16] = {};
+        GetPrivateProfileStringW(kAppName, L"Theme", L"dark", th, 16, IniPath().c_str());
+        theme = ParseTheme(th);
+        wchar_t ac[32] = {};
+        GetPrivateProfileStringW(kAppName, L"Accent", L"", ac, 32, IniPath().c_str());
+        accent = kJuiceGreen;
+        ParseAccent(ac, accent);   // empty or junk: Juice green
+    }
     void Load() {
         // Hand-edited or damaged values fall back to the default instead of changing behaviour.
         wchar_t raw[32] = {};
@@ -87,11 +94,19 @@ struct Settings {
         autostart = GetInt(L"Autostart", 1) != 0;
         showNames = GetInt(L"WidgetNames", 0) != 0;
         iconStyle = GetInt(L"IconStyle", 0) == 1 ? 1 : 0;
-        wchar_t th[16] = {};
-        GetPrivateProfileStringW(kAppName, L"Theme", L"dark", th, 16, IniPath().c_str());
-        theme = ParseTheme(th);
+        LoadLook();
+        wchar_t zm[16] = {};
+        GetPrivateProfileStringW(kAppName, L"Zoom", L"100", zm, 16, IniPath().c_str());
+        zoom = ParseZoom(zm);
+        smooth = GetInt(L"Smooth", 1) != 0;
     }
 } g_set;
+
+void SaveTheme() { WritePrivateProfileStringW(kAppName, L"Theme", ThemeName(g_set.theme), IniPath().c_str()); }
+void SaveAccent() { WritePrivateProfileStringW(kAppName, L"Accent", AccentHex(g_set.accent).c_str(), IniPath().c_str()); }
+
+Look g_look;
+void RebuildLook() { g_look = MakeLook(g_set.theme, g_set.accent); }
 
 // ---- state --------------------------------------------------------------------------------------
 
@@ -109,6 +124,7 @@ struct Entry {
 HINSTANCE g_inst;
 HWND g_msgWnd = nullptr, g_widget = nullptr;
 UINT g_taskbarCreated = 0;
+UINT g_minibarTheme = 0;   // "Minibar.Theme.v1": Minibar's Apply to all apps changed Theme / Accent
 std::map<std::wstring, Entry> g_devs;
 std::set<std::wstring> g_alerted;  // devices already warned about; survives them dropping off the list
 bool g_exiting = false;
@@ -228,8 +244,6 @@ bool LightTaskbar() {
     return v != 0;
 }
 
-enum class Tone { Normal, Warn, Low, Charging, Stale };
-
 Tone ToneFor(const Entry& e) {
     if (e.stale) return Tone::Stale;
     if (e.r.charging) return Tone::Charging;
@@ -239,7 +253,8 @@ Tone ToneFor(const Entry& e) {
     return Tone::Normal;
 }
 
-COLORREF ToneColor(Tone t, bool light) {
+// Tray colours follow the taskbar (light or dark), not Juice's own theme.
+COLORREF TrayColor(Tone t, bool light) {
     switch (t) {
         case Tone::Low: return light ? RGB(0xC4, 0x2B, 0x1C) : RGB(0xFF, 0x63, 0x5A);
         case Tone::Warn: return light ? RGB(0xB3, 0x6B, 0x00) : RGB(0xFF, 0xC1, 0x3B);
@@ -330,10 +345,10 @@ void RefreshIcons(bool force) {
     for (Entry* e : list) {
         std::wstring text = e->r.percent >= 0 ? std::to_wstring(e->r.percent) : L"?";
         Tone tone = ToneFor(*e);
-        COLORREF col = ToneColor(tone, light);
+        COLORREF col = TrayColor(tone, light);
         // Symbol style: the symbol in the taskbar's text colour (grey when asleep), the ring
         // filled in the level's colour (white normally, amber / red when low, green charging).
-        COLORREF fg = e->stale ? ToneColor(Tone::Stale, light) : ToneColor(Tone::Normal, light);
+        COLORREF fg = e->stale ? TrayColor(Tone::Stale, light) : TrayColor(Tone::Normal, light);
         std::wstring sig = text + Fmt(L"|%06X|%d|%d|%d|%d", (unsigned)col, size, g_set.iconStyle, (int)e->r.kind, e->stale);
         std::wstring tip = TipFor(*e);
         if (!force && e->iconAdded && sig == e->iconSig && tip == e->tipSig) continue;
@@ -358,7 +373,7 @@ void RefreshIcons(bool force) {
     bool wantPlaceholder = list.empty();
     if (wantPlaceholder && (!g_placeholder || force)) {
         if (g_placeholderIcon) DestroyIcon(g_placeholderIcon);
-        g_placeholderIcon = MakeNumberIcon(L"\x2013", ToneColor(Tone::Stale, light), size);
+        g_placeholderIcon = MakeNumberIcon(L"\x2013", TrayColor(Tone::Stale, light), size);
         g_placeholder = AddIcon(kPlaceholderIcon, g_placeholderIcon, g_devs.empty() ? L"Juice\nLooking for your devices..." : L"Juice\nAll devices are hidden");
         anyAdded |= g_placeholder;
     } else if (!wantPlaceholder && g_placeholder) {
@@ -540,180 +555,126 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
 }
 
 // ---- widget ---------------------------------------------------------------------------------------
+// A layered window drawn with per-pixel alpha (view.cpp's PaintWidget): rounded glass, the accent glow and
+// a tile per device. It is drawn for the scale of the monitor it is on, so it stays sharp when dragged
+// between screens with different scaling.
 
-struct WidgetFonts {
-    HFONT name = nullptr, pct = nullptr, tiny = nullptr;
-    int dpi = 0;
-} g_wf;
+Canvas32 g_wcv;
+std::map<std::wstring, float> g_shown;   // the level each bar shows while it glides (Smooth on)
+
+float ScaleFor(HWND w) {
+    int dpi = w ? (int)GetDpiForWindow(w) : 96;
+    if (dpi <= 0) dpi = 96;
+    return dpi / 96.f * g_set.zoom / 100.f;
+}
 
 int Sc(int v, int dpi) { return MulDiv(v, dpi, 96); }
 
-void EnsureFonts(int dpi) {
-    if (g_wf.dpi == dpi && g_wf.name) return;
-    for (HFONT* f : { &g_wf.name, &g_wf.pct, &g_wf.tiny })
-        if (*f) DeleteObject(*f);
-    auto mk = [&](int px, int weight, const wchar_t* face) {
-        return CreateFontW(-Sc(px, dpi), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                           CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
-    };
-    g_wf.name = mk(13, FW_NORMAL, L"Segoe UI Variable Text");
-    g_wf.pct = mk(15, FW_SEMIBOLD, L"Segoe UI Variable Text");
-    g_wf.tiny = mk(12, FW_NORMAL, L"Segoe UI Variable Text");
-    g_wf.dpi = dpi;
+std::wstring SeenText(const Entry& e) {
+    if (!e.stale || !e.lastSeen) return L"";
+    ULONGLONG mins = (AwakeMs() - e.lastSeen) / 60000;
+    return mins ? Fmt(L"last seen %llu min ago", mins) : std::wstring();
 }
 
-HICON WidgetGlyph(Kind k, COLORREF c, int size) {
-    static std::map<std::wstring, HICON> cache;
-    std::wstring key = Fmt(L"%d|%06X|%d", (int)k, (unsigned)c, size);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    HICON i = MakeGlyphIcon(k, c, size);
-    cache[key] = i;
-    return i;
+DevRow RowFor(const Entry& e) {
+    DevRow d;
+    d.key = e.r.key;
+    d.name = DisplayName(e);
+    d.original = e.r.name;
+    d.renamed = g_names.count(e.r.key) != 0 && d.name != e.r.name;
+    d.via = e.r.via;
+    d.kind = e.r.kind;
+    d.percent = e.r.percent;
+    d.charging = e.r.charging;
+    d.stale = e.stale;
+    d.buds = e.r.buds;
+    d.left = e.r.left;
+    d.right = e.r.right;
+    d.box = e.r.box;
+    d.leftChg = e.r.leftChg;
+    d.rightChg = e.r.rightChg;
+    d.boxChg = e.r.boxChg;
+    d.hidden = IsHidden(e.r.key);
+    d.present = true;
+    d.tone = ToneFor(e);
+    d.seen = SeenText(e);
+    return d;
 }
 
-HICON WidgetSymbol(Sym sym, COLORREF c, int size) {
-    static std::map<std::wstring, HICON> cache;
-    std::wstring key = Fmt(L"%d|%06X|%d", (int)sym, (unsigned)c, size);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-    HICON i = MakeSymbolIcon(sym, c, size);
-    cache[key] = i;
-    return i;
-}
-
-int RowHeight(const Entry& e, int dpi) { return Sc(e.r.buds ? 62 : 42, dpi); }
-
-SIZE WidgetSize(int dpi) {
-    int h = Sc(6, dpi) * 2;
-    auto list = Ordered();
-    if (list.empty()) h += Sc(42, dpi);
-    for (Entry* e : list) h += RowHeight(*e, dpi);
-    return { Sc(g_set.showNames ? 272 : 224, dpi), h };
-}
-
-void FillPill(HDC dc, const RECT& r, COLORREF c) {
-    if (r.right <= r.left) return;
-    HBRUSH b = CreateSolidBrush(c);
-    HGDIOBJ oldB = SelectObject(dc, b), oldP = SelectObject(dc, GetStockObject(NULL_PEN));
-    int h = r.bottom - r.top;
-    RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, h, h);
-    SelectObject(dc, oldB);
-    SelectObject(dc, oldP);
-    DeleteObject(b);
-}
-
-// Each device is its symbol, a level bar and the percentage. The name stays in the tray tooltip.
-void PaintWidget(HWND hwnd, HDC target) {
-    int dpi = GetDpiForWindow(hwnd);
-    if (!dpi) dpi = 96;
-    EnsureFonts(dpi);
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    HDC dc = CreateCompatibleDC(target);
-    HBITMAP bmp = CreateCompatibleBitmap(target, rc.right, rc.bottom);
-    HGDIOBJ oldBmp = SelectObject(dc, bmp);
-    HGDIOBJ oldFont = GetCurrentObject(dc, OBJ_FONT);
-    const Palette& pal = PaletteFor(g_set.theme);
-    HBRUSH bg = CreateSolidBrush(pal.bg);
-    FillRect(dc, &rc, bg);
-    DeleteObject(bg);
-    SetBkMode(dc, TRANSPARENT);
-
-    int pad = Sc(14, dpi);
-    int y = Sc(6, dpi);
-    const COLORREF chargeCol = ToneColor(Tone::Charging, pal.light);
-    auto list = Ordered();
-    if (list.empty()) {
-        SelectObject(dc, g_wf.name);
-        SetTextColor(dc, pal.sub);
-        RECT t{ pad, y, rc.right - pad, y + Sc(42, dpi) };
-        DrawTextW(dc, g_devs.empty() ? L"Looking for your devices..." : L"All devices are hidden", -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+WidgetModel BuildWidgetModel() {
+    WidgetModel m;
+    m.showNames = g_set.showNames;
+    m.anyKnown = !g_devs.empty();
+    for (Entry* e : Ordered()) {
+        DevRow d = RowFor(*e);
+        if (g_set.smooth) {
+            auto it = g_shown.find(d.key);
+            if (it != g_shown.end()) d.shown = it->second;
+        }
+        m.rows.push_back(d);
     }
-    for (Entry* e : list) {
-        const int topH = Sc(42, dpi);
-        Tone tone = ToneFor(*e);
-        COLORREF accent = ToneColor(tone, pal.light);
-        int gs = Sc(26, dpi);
-        HICON gi = WidgetGlyph(e->r.kind, e->stale ? pal.glyphStale : pal.glyph, gs);
-        if (gi) DrawIconEx(dc, pad, y + (topH - gs) / 2, gi, gs, gs, 0, nullptr, DI_NORMAL);
-        int x0 = pad + gs + Sc(12, dpi);
+    return m;
+}
 
-        // Percent in a fixed column, so the bars of all rows line up.
-        int pctW = Sc(44, dpi);
-        RECT p{ rc.right - pad - pctW, y, rc.right - pad, y + topH };
-        std::wstring pct = PctText(e->r.percent);
-        SelectObject(dc, g_wf.pct);
-        SetTextColor(dc, tone == Tone::Normal ? pal.pct : accent);
-        DrawTextW(dc, pct.c_str(), -1, &p, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-
-        // Status: a bolt while charging, a moon while asleep.
-        int barRight = p.left - Sc(8, dpi);
-        int ss = Sc(14, dpi);
-        if (e->stale || e->r.charging) {
-            HICON si = e->stale ? WidgetSymbol(Sym::Moon, pal.moon, ss) : WidgetSymbol(Sym::Bolt, chargeCol, ss);
-            if (si) DrawIconEx(dc, barRight - ss, y + (topH - ss) / 2, si, ss, ss, 0, nullptr, DI_NORMAL);
-            barRight -= ss + Sc(6, dpi);
+// One step of the glide toward each device's level. True while something still moves.
+bool StepEase() {
+    bool moving = false;
+    for (Entry* e : Ordered()) {
+        float target = (float)std::max(0, e->r.percent);
+        auto it = g_shown.find(e->r.key);
+        if (it == g_shown.end()) it = g_shown.emplace(e->r.key, 0.f).first;   // a new device fills up from empty
+        float& v = it->second;
+        float d = target - v;
+        if (std::fabs(d) < 0.3f) v = target;
+        else {
+            v += d * 0.2f;
+            moving = true;
         }
-
-        // Level bar
-        int barH = Sc(5, dpi), barY = g_set.showNames ? y + Sc(28, dpi) : y + (topH - barH) / 2;
-        if (g_set.showNames) {
-            std::wstring label = DisplayName(*e);
-            SelectObject(dc, g_wf.name);
-            SetTextColor(dc, e->stale ? pal.nameStale : pal.name);
-            RECT n{ x0, y + Sc(5, dpi), barRight, y + Sc(25, dpi) };
-            DrawTextW(dc, label.c_str(), -1, &n, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
-        RECT track{ x0, barY, barRight, barY + barH };
-        FillPill(dc, track, pal.track);
-        if (e->r.percent > 0) {
-            RECT fill = track;
-            fill.right = track.left + std::max<int>(barH, (track.right - track.left) * std::min(e->r.percent, 100) / 100);
-            FillPill(dc, fill, e->stale ? pal.fillStale : tone == Tone::Normal ? pal.fill : accent);
-        }
-
-        // Earbuds: left bud, right bud, case
-        if (e->r.buds) {
-            struct Part { Sym sym; int v; bool chg; };
-            const Part parts[] = { { Sym::BudLeft, e->r.left, e->r.leftChg },
-                                   { Sym::BudRight, e->r.right, e->r.rightChg },
-                                   { Sym::Case, e->r.box, e->r.boxChg } };
-            int colW = (rc.right - pad * 2) / 3;  // the full width, so "100%" with a bolt always fits
-            int rowTop = y + topH - Sc(6, dpi), rowH = Sc(20, dpi);
-            int is = Sc(15, dpi), bs = Sc(11, dpi);
-            COLORREF partCol = e->stale ? pal.partStale : pal.part;
-            SelectObject(dc, g_wf.tiny);
-            for (int i = 0; i < 3; i++) {
-                int cx = pad + colW * i;
-                HICON pi = WidgetSymbol(parts[i].sym, partCol, is);
-                if (pi) DrawIconEx(dc, cx, rowTop + (rowH - is) / 2, pi, is, is, 0, nullptr, DI_NORMAL);
-                std::wstring txt = PctText(parts[i].v);
-                SetTextColor(dc, partCol);
-                RECT t{ cx + is + Sc(4, dpi), rowTop, cx + colW, rowTop + rowH };
-                DrawTextW(dc, txt.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                if (parts[i].chg) {
-                    SIZE sz{};
-                    GetTextExtentPoint32W(dc, txt.c_str(), (int)txt.size(), &sz);
-                    HICON bi = WidgetSymbol(Sym::Bolt, chargeCol, bs);
-                    if (bi) DrawIconEx(dc, t.left + sz.cx + Sc(1, dpi), rowTop + (rowH - bs) / 2, bi, bs, bs, 0, nullptr, DI_NORMAL);
-                }
-            }
-        }
-        y += RowHeight(*e, dpi);
     }
-    BitBlt(target, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, oldFont);
-    SelectObject(dc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    return moving;
+}
+
+void RenderWidget() {
+    if (!g_widget) return;
+    WidgetModel m = BuildWidgetModel();
+    float s = ScaleFor(g_widget);
+    int w = 0, h = 0;
+    WidgetSize(m, s, w, h);
+    if (!g_wcv.Ensure(w, h)) return;
+    memset(g_wcv.bits, 0, (size_t)g_wcv.w * g_wcv.h * 4);
+    PaintWidget(*g_wcv.img, m, g_look, s);
+    GdiFlush();
+    SIZE sz{ g_wcv.w, g_wcv.h };
+    POINT src{ 0, 0 };
+    BLENDFUNCTION bf{ AC_SRC_OVER, 0, 250, AC_SRC_ALPHA };   // a touch see-through, like before
+    UpdateLayeredWindow(g_widget, nullptr, nullptr, &sz, g_wcv.dc, &src, 0, &bf, ULW_ALPHA);
+}
+
+// Starts the glide when a level changed (Smooth on), else draws the new levels straight away.
+void WidgetLevelsChanged() {
+    if (!g_widget) return;
+    if (g_set.smooth && IsWindowVisible(g_widget)) {
+        if (StepEase()) {
+            SetTimer(g_msgWnd, TIMER_EASE, 16, nullptr);
+            return;
+        }
+    } else {
+        g_shown.clear();
+    }
+    RenderWidget();
+}
+
+SIZE WidgetPixelSize() {
+    int w = 0, h = 0;
+    WidgetSize(BuildWidgetModel(), ScaleFor(g_widget), w, h);
+    return { w, h };
 }
 
 void PlaceWidget(bool resetPos, bool zorder = false) {
     if (!g_widget) return;
     int dpi = GetDpiForWindow(g_widget);
     if (!dpi) dpi = 96;
-    SIZE sz = WidgetSize(dpi);
+    SIZE sz = WidgetPixelSize();
     RECT wr;
     GetWindowRect(g_widget, &wr);
     int x = wr.left, y = wr.top;
@@ -738,9 +699,9 @@ void PlaceWidget(bool resetPos, bool zorder = false) {
     }
     // Only touch the z-order when asked: re-asserting HWND_NOTOPMOST on every refresh would pull
     // the widget above the window Anas is working in.
-    UINT flags = SWP_NOACTIVATE | (zorder ? 0 : SWP_NOZORDER);
-    SetWindowPos(g_widget, g_set.onTop ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, sz.cx, sz.cy, flags);
-    InvalidateRect(g_widget, nullptr, FALSE);
+    UINT flags = SWP_NOACTIVATE | SWP_NOSIZE | (zorder ? 0 : SWP_NOZORDER);
+    SetWindowPos(g_widget, g_set.onTop ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, 0, 0, flags);
+    RenderWidget();
 }
 
 void ShowWidget(bool show) {
@@ -748,154 +709,31 @@ void ShowWidget(bool show) {
     if (show) {
         PlaceWidget(false);
         ShowWindow(g_widget, SW_SHOWNOACTIVATE);
+        WidgetLevelsChanged();
     } else {
         ShowWindow(g_widget, SW_HIDE);
     }
 }
 
-// Windows 11 title bar and outline for the current theme (like Minibar): dark or light caption,
-// black caption with a #1F1F24 outline on OLED, #E0E0E0 outline on Light, Windows' own border on Dark.
-void ApplyTitleBar(HWND wnd) {
-    if (!wnd) return;
-    const Palette& pal = PaletteFor(g_set.theme);
-    BOOL dark = pal.light ? FALSE : TRUE;
-    DwmSetWindowAttribute(wnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    if (pal.mode != ThemeMode::Dark) {
-        COLORREF cap = pal.bg;
-        DwmSetWindowAttribute(wnd, 35 /* DWMWA_CAPTION_COLOR */, &cap, sizeof(cap));
-    }
-    COLORREF border = pal.border == CLR_INVALID ? 0xFFFFFFFF /* DWMWA_COLOR_DEFAULT */ : pal.border;
-    DwmSetWindowAttribute(wnd, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
+// Native menus (tray and widget) in the theme's light or dark style. uxtheme's SetPreferredAppMode (ordinal
+// 135) and FlushMenuThemes (136) are what Explorer itself uses; missing on old builds = Windows' default menus.
+void ThemeMenus() {
+    static HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    using SetMode = int(WINAPI*)(int);
+    using Flush = void(WINAPI*)();
+    auto set = (SetMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    auto flush = (Flush)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (set) set(g_look.light ? 3 /* ForceLight */ : 2 /* ForceDark */);
+    if (flush) flush();
 }
 
-// The widget's outline follows the theme; then it repaints.
-void ApplyWidgetTheme() {
-    if (!g_widget) return;
-    const Palette& pal = PaletteFor(g_set.theme);
-    COLORREF border = pal.border == CLR_INVALID ? 0xFFFFFFFF /* DWMWA_COLOR_DEFAULT */ : pal.border;
-    DwmSetWindowAttribute(g_widget, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
-    InvalidateRect(g_widget, nullptr, FALSE);
-}
-
-// ---- rename box -----------------------------------------------------------------------------------
-
-struct RenameBox {
-    HWND edit = nullptr;
-    bool done = false, accepted = false;
-    std::wstring text;
-    HBRUSH bg = nullptr, field = nullptr;
-};
-
-LRESULT CALLBACK RenameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* box = (RenameBox*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    switch (msg) {
-        case WM_COMMAND:
-            if (box && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-                box->accepted = LOWORD(wp) == IDOK;
-                if (box->accepted) {
-                    wchar_t buf[64] = {};
-                    GetWindowTextW(box->edit, buf, 64);
-                    box->text = buf;
-                }
-                box->done = true;
-            }
-            return 0;
-        case WM_CLOSE:
-            if (box) box->done = true;
-            return 0;
-        case WM_ERASEBKGND: {   // the class brush is fixed at first use, so paint the current theme's background here
-            RECT r;
-            GetClientRect(hwnd, &r);
-            if (box && box->bg) FillRect((HDC)wp, &r, box->bg);
-            return 1;
-        }
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN:
-            SetTextColor((HDC)wp, PaletteFor(g_set.theme).text);
-            SetBkColor((HDC)wp, PaletteFor(g_set.theme).bg);
-            return box ? (LRESULT)box->bg : 0;
-        case WM_CTLCOLOREDIT:
-            SetTextColor((HDC)wp, PaletteFor(g_set.theme).text);
-            SetBkColor((HDC)wp, PaletteFor(g_set.theme).field);
-            return box ? (LRESULT)box->field : 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-// Returns true when the user pressed OK. An empty result means "use the original name".
-bool AskName(const std::wstring& current, std::wstring& result) {
-    static bool registered = false;
-    if (!registered) {
-        WNDCLASSEXW wc{ sizeof(wc) };
-        wc.lpfnWndProc = RenameProc;
-        wc.hInstance = g_inst;
-        wc.lpszClassName = L"JuiceRename";
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = CreateSolidBrush(RGB(0x20, 0x20, 0x20));
-        RegisterClassExW(&wc);
-        registered = true;
-    }
-    POINT pt;
-    GetCursorPos(&pt);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{ sizeof(mi) };
-    GetMonitorInfoW(mon, &mi);
-    UINT dpiX = 96, dpiY = 96;
-    using DpiFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
-        if (auto fn = (DpiFn)GetProcAddress(shcore, "GetDpiForMonitor")) fn(mon, 0, &dpiX, &dpiY);
-        FreeLibrary(shcore);
-    }
-    int dpi = (int)dpiX;
-    RECT rc{ 0, 0, Sc(320, dpi), Sc(132, dpi) };
-    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    AdjustWindowRectExForDpi(&rc, style, FALSE, WS_EX_TOPMOST, dpi);
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    int x = (mi.rcWork.left + mi.rcWork.right - w) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
-    HWND wnd = CreateWindowExW(WS_EX_TOPMOST, L"JuiceRename", L"Rename device", style, x, y, w, h, nullptr, nullptr, g_inst, nullptr);
-    if (!wnd) return false;
-    ApplyTitleBar(wnd);
-    RenameBox box;
-    box.bg = CreateSolidBrush(PaletteFor(g_set.theme).bg);
-    box.field = CreateSolidBrush(PaletteFor(g_set.theme).field);
-    SetWindowLongPtrW(wnd, GWLP_USERDATA, (LONG_PTR)&box);
-    HFONT font = CreateFontW(-Sc(14, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Variable Text");
-    auto child = [&](const wchar_t* cls, const wchar_t* text, DWORD st, DWORD ex, int cx, int cy, int cw, int ch, UINT_PTR id) {
-        HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | st, Sc(cx, dpi), Sc(cy, dpi), Sc(cw, dpi), Sc(ch, dpi), wnd, (HMENU)id, g_inst, nullptr);
-        SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
-        return c;
-    };
-    child(L"STATIC", L"Name (leave empty for the original)", SS_NOPREFIX, 0, 14, 12, 292, 22, 0);
-    box.edit = child(L"EDIT", current.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL, 0, 14, 38, 292, 28, 100);
-    SendMessageW(box.edit, EM_SETLIMITTEXT, 32, 0);
-    child(L"BUTTON", L"Save", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 126, 86, 86, 30, IDOK);
-    child(L"BUTTON", L"Cancel", WS_TABSTOP, 0, 220, 86, 86, 30, IDCANCEL);
-    ShowWindow(wnd, SW_SHOW);
-    SetForegroundWindow(wnd);
-    SetFocus(box.edit);
-    SendMessageW(box.edit, EM_SETSEL, 0, -1);
-    MSG m;
-    while (!box.done) {
-        BOOL got = GetMessageW(&m, nullptr, 0, 0);
-        if (got <= 0) {
-            if (got == 0) PostQuitMessage((int)m.wParam);  // Juice is closing: let the main loop see it
-            box.done = true;
-            box.accepted = false;
-            break;
-        }
-        if (!IsDialogMessageW(wnd, &m)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-    }
-    SetWindowLongPtrW(wnd, GWLP_USERDATA, 0);
-    DestroyWindow(wnd);
-    DeleteObject(font);
-    DeleteObject(box.bg);
-    DeleteObject(box.field);
-    if (box.accepted) result = box.text;
-    return box.accepted;
+// Theme, accent or zoom changed (from Settings or Minibar): everything that shows them redraws.
+void LookChanged() {
+    RebuildLook();
+    ThemeMenus();
+    if (g_widget) PlaceWidget(false);
+    PanelRetheme();
 }
 
 // Every device Juice knows, including hidden ones that are switched off right now.
@@ -925,42 +763,46 @@ void SaveStatus();  // below, beside ApplyReadings
 
 void DevicesChanged() {
     RefreshIcons(false);
-    if (g_widget) {
-        if (IsWindowVisible(g_widget)) PlaceWidget(false);
-        InvalidateRect(g_widget, nullptr, FALSE);
-    }
+    if (g_widget) PlaceWidget(false);
+    PanelRefresh();
     SaveStatus();
+}
+
+// Hide / show, and the name a device is shown with. An empty name, or the device's own, means its own name.
+void SetHidden(const std::wstring& key, bool hide, const std::wstring& label) {
+    if (hide) {
+        g_hidden[key] = label;
+        SaveEntry(L"Hidden", key, &label);
+    } else {
+        g_hidden.erase(key);
+        SaveEntry(L"Hidden", key, nullptr);
+    }
+}
+
+void SetName(const std::wstring& key, std::wstring name) {
+    while (!name.empty() && iswspace(name.back())) name.pop_back();
+    while (!name.empty() && iswspace(name.front())) name.erase(0, 1);
+    if (name.size() > 32) name.resize(32);
+    auto dev = g_devs.find(key);
+    if (name.empty() || (dev != g_devs.end() && name == dev->second.r.name)) {
+        g_names.erase(key);
+        SaveEntry(L"Names", key, nullptr);
+    } else {
+        g_names[key] = name;
+        SaveEntry(L"Names", key, &name);
+    }
+    if (IsHidden(key)) {  // keep the label right while it is hidden
+        std::wstring label = name.empty() && dev != g_devs.end() ? dev->second.r.name : name;
+        if (!label.empty()) SetHidden(key, true, label);
+    }
 }
 
 void HandleDeviceCommand(const KnownDevice& d, int action) {
     if (action == 0) {  // hide / show
-        if (d.hidden) {
-            g_hidden.erase(d.key);
-            SaveEntry(L"Hidden", d.key, nullptr);
-        } else {
-            g_hidden[d.key] = d.label;
-            SaveEntry(L"Hidden", d.key, &d.label);
-        }
-    } else if (action == 1) {  // rename
-        std::wstring name;
-        if (!AskName(d.label, name)) return;
-        while (!name.empty() && name.back() == L' ') name.pop_back();
-        while (!name.empty() && name.front() == L' ') name.erase(0, 1);
-        auto dev = g_devs.find(d.key);
-        if (name.empty() || (dev != g_devs.end() && name == dev->second.r.name)) {
-            g_names.erase(d.key);
-            SaveEntry(L"Names", d.key, nullptr);
-        } else {
-            g_names[d.key] = name;
-            SaveEntry(L"Names", d.key, &name);
-        }
-        if (IsHidden(d.key)) {  // keep the menu label right while it is hidden
-            std::wstring label = name.empty() && dev != g_devs.end() ? dev->second.r.name : name;
-            if (!label.empty()) {
-                g_hidden[d.key] = label;
-                SaveEntry(L"Hidden", d.key, &label);
-            }
-        }
+        SetHidden(d.key, !d.hidden, d.label);
+    } else if (action == 1) {  // rename: in the Settings window, right in the device's row
+        PanelOpen(d.key);
+        return;
     } else {  // original name
         g_names.erase(d.key);
         SaveEntry(L"Names", d.key, nullptr);
@@ -971,22 +813,14 @@ void HandleDeviceCommand(const KnownDevice& d, int action) {
 // ---- menu -----------------------------------------------------------------------------------------
 
 void ShowMenu(HWND owner) {
+    // Short: everything else lives in the Settings window ("Open Juice").
+    ThemeMenus();
     HMENU m = CreatePopupMenu();
-    HMENU alert = CreatePopupMenu();
-    AppendMenuW(alert, MF_STRING | (g_set.alertAt == 0 ? MF_CHECKED : 0), IDM_ALERT_OFF, L"Off");
-    for (int v : { 10, 15, 20, 25, 30 })
-        AppendMenuW(alert, MF_STRING | (g_set.alertAt == v ? MF_CHECKED : 0), IDM_ALERT_OFF + v, (std::to_wstring(v) + L"%").c_str());
-    HMENU style = CreatePopupMenu();
-    AppendMenuW(style, MF_STRING | (g_set.iconStyle == 0 ? MF_CHECKED : 0), IDM_STYLE_SYMBOL, L"Device symbol + ring");
-    AppendMenuW(style, MF_STRING | (g_set.iconStyle == 1 ? MF_CHECKED : 0), IDM_STYLE_NUMBER, L"Number");
-    HMENU theme = CreatePopupMenu();
-    const wchar_t* themeLabels[] = { L"Dark", L"OLED", L"Light" };
-    for (int i = 0; i < 3; i++)
-        AppendMenuW(theme, MF_STRING | ((int)g_set.theme == i ? MF_CHECKED : 0), IDM_THEME_DARK + i, themeLabels[i]);
+    AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open Juice");
+    SetMenuDefaultItem(m, IDM_OPEN, FALSE);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_set.widget ? MF_CHECKED : 0), IDM_WIDGET, L"Show widget");
     AppendMenuW(m, MF_STRING | (g_set.onTop ? MF_CHECKED : 0), IDM_ONTOP, L"Keep widget on top");
-    AppendMenuW(m, MF_STRING | (g_set.showNames ? MF_CHECKED : 0), IDM_NAMES, L"Show device names");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)theme, L"Widget theme");
     auto known = KnownDevices();
     HMENU devices = CreatePopupMenu();
     for (size_t i = 0; i < known.size(); i++) {
@@ -1001,9 +835,6 @@ void ShowMenu(HWND owner) {
     }
     if (known.empty()) AppendMenuW(devices, MF_STRING | MF_GRAYED, 0, L"No devices yet");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)devices, L"Devices");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)style, L"Taskbar icons");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)alert, L"Low-battery alert");
-    AppendMenuW(m, MF_STRING | (AutostartActive() ? MF_CHECKED : 0), IDM_AUTOSTART, L"Start with Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_REFRESH, L"Refresh now");
     AppendMenuW(m, MF_STRING, IDM_DIAG, L"Diagnostics...");
@@ -1016,46 +847,20 @@ void ShowMenu(HWND owner) {
     PostMessageW(owner, WM_NULL, 0, 0);
     DestroyMenu(m);
     if (!cmd) return;
-    if (cmd == IDM_WIDGET) {
-        g_set.widget = !g_set.widget;
-        SetInt(L"Widget", g_set.widget);
-        ShowWidget(g_set.widget);
+    if (cmd == IDM_OPEN) {
+        PanelOpen();
+    } else if (cmd == IDM_WIDGET) {
+        PanelAction(L"widget");
     } else if (cmd == IDM_ONTOP) {
-        g_set.onTop = !g_set.onTop;
-        SetInt(L"WidgetOnTop", g_set.onTop);
-        PlaceWidget(false, true);
-    } else if (cmd == IDM_NAMES) {
-        g_set.showNames = !g_set.showNames;
-        SetInt(L"WidgetNames", g_set.showNames);
-        DevicesChanged();
-    } else if (cmd >= IDM_THEME_DARK && cmd <= IDM_THEME_LIGHT) {
-        g_set.theme = (ThemeMode)(cmd - IDM_THEME_DARK);
-        WritePrivateProfileStringW(kAppName, L"Theme", ThemeName(g_set.theme), IniPath().c_str());
-        ApplyWidgetTheme();
+        PanelAction(L"ontop");
     } else if (cmd >= IDM_DEVICE && (cmd - IDM_DEVICE) / 3 < known.size()) {
         HandleDeviceCommand(known[(cmd - IDM_DEVICE) / 3], (int)((cmd - IDM_DEVICE) % 3));
-    } else if (cmd == IDM_AUTOSTART) {
-        bool on = !AutostartActive();
-        g_set.autostart = on;
-        SetInt(L"Autostart", on);
-        SetAutostart(on);
-    } else if (cmd == IDM_STYLE_SYMBOL || cmd == IDM_STYLE_NUMBER) {
-        g_set.iconStyle = cmd == IDM_STYLE_NUMBER ? 1 : 0;
-        SetInt(L"IconStyle", g_set.iconStyle);
-        RefreshIcons(true);
     } else if (cmd == IDM_REFRESH) {
         RequestPoll();
     } else if (cmd == IDM_DIAG) {
         RequestDiagnostics();
     } else if (cmd == IDM_EXIT) {
         DestroyWindow(g_msgWnd);
-    } else if (cmd >= IDM_ALERT_OFF && cmd <= IDM_ALERT_OFF + 100) {
-        g_set.alertAt = (int)(cmd - IDM_ALERT_OFF);
-        SetInt(L"AlertAt", g_set.alertAt);
-        g_alerted.clear();
-        RefreshIcons(true);
-        CheckAlerts();
-        if (g_widget) InvalidateRect(g_widget, nullptr, FALSE);
     }
 }
 
@@ -1105,7 +910,11 @@ void ApplyReadings(std::vector<Reading>& readings) {
     }
     RefreshIcons(false);
     CheckAlerts();
-    if (g_widget && IsWindowVisible(g_widget)) PlaceWidget(false);
+    if (g_widget && IsWindowVisible(g_widget)) {
+        PlaceWidget(false);
+        WidgetLevelsChanged();
+    }
+    PanelRefresh();
     SaveStatus();
 }
 
@@ -1142,20 +951,16 @@ LRESULT CALLBACK WidgetProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTimer(g_msgWnd, TIMER_SAVEPOS, 300, nullptr);
             return 0;
         case WM_DPICHANGED: {
+            // Dragged onto a screen with other scaling: redraw at its scale right away (no stretched frame).
             RECT* r = (RECT*)lp;
-            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-            PlaceWidget(false);
+            SetWindowPos(hwnd, nullptr, r->left, r->top, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+            RenderWidget();
             return 0;
         }
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC dc = BeginPaint(hwnd, &ps);
-            PaintWidget(hwnd, dc);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
+        case WM_NCLBUTTONDOWN:
+        case WM_NCRBUTTONDOWN:
+            // Juice never takes focus from the widget, so Windows has nothing to draw an outline around.
+            break;
         case WM_CLOSE:
             g_set.widget = false;
             SetInt(L"Widget", 0);
@@ -1166,6 +971,17 @@ LRESULT CALLBACK WidgetProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == g_minibarTheme && g_minibarTheme) {
+        // Minibar's "Apply to all apps" wrote Theme and Accent into settings.ini: take only those two.
+        ThemeMode oldTheme = g_set.theme;
+        gfx::ARGB oldAccent = g_set.accent;
+        g_set.LoadLook();
+        if (g_set.theme != oldTheme || g_set.accent != oldAccent) {
+            Log(L"theme from Minibar: %ls %ls", ThemeName(g_set.theme), AccentHex(g_set.accent).c_str());
+            LookChanged();
+        }
+        return 0;
+    }
     if (msg == g_taskbarCreated && g_taskbarCreated) {
         // Explorer restarted: every icon has to be added again.
         for (auto& [k, e] : g_devs) e.iconAdded = false;
@@ -1193,6 +1009,7 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_set.widget = !(g_widget && IsWindowVisible(g_widget));
                 SetInt(L"Widget", g_set.widget);
                 ShowWidget(g_set.widget);
+                PanelRefresh();
             }
             return 0;
         }
@@ -1200,9 +1017,11 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);   // same as Exit in the menu: icons removed, poller stopped
             return 0;
         case WM_APP_SHOW:
+            // Juice opened again by hand: its window comes up (the widget too, as before).
             g_set.widget = true;
             SetInt(L"Widget", 1);
             ShowWidget(true);
+            PanelOpen();
             return 0;
         case WM_TIMER:
             if (wp == TIMER_HOUSEKEEPING) {
@@ -1214,7 +1033,11 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         e.stale = true;
                         changed = true;
                     }
-                if (changed) RefreshIcons(false);
+                if (changed) {
+                    RefreshIcons(false);
+                    RenderWidget();
+                    PanelRefresh();
+                }
                 CheckAlerts();  // delivers alerts held back during games
                 RefreshIcons(false);  // tooltips show "last seen" minutes
                 ULONGLONG awake = AwakeMs(), hb = PollerHeartbeat();
@@ -1229,6 +1052,9 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_DEVCHANGE || wp == TIMER_RESUME) {
                 KillTimer(hwnd, wp);
                 RequestPoll();
+            } else if (wp == TIMER_EASE) {
+                if (!StepEase() || !g_set.smooth || !g_widget || !IsWindowVisible(g_widget)) KillTimer(hwnd, wp);
+                RenderWidget();
             } else if (wp == TIMER_PROMOTE) {
                 KillTimer(hwnd, wp);
                 PromoteIcons();
@@ -1255,7 +1081,10 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return TRUE;
         case WM_SETTINGCHANGE:
-            if (lp && !wcscmp((const wchar_t*)lp, L"ImmersiveColorSet")) RefreshIcons(true);
+            if (lp && !wcscmp((const wchar_t*)lp, L"ImmersiveColorSet")) {
+                RefreshIcons(true);
+                ThemeMenus();
+            }
             return 0;
         case WM_DPICHANGED:
         case WM_DISPLAYCHANGE:
@@ -1269,6 +1098,7 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& [k, e] : g_devs)
                 if (e.iconAdded) DeleteIcon(e.iconId);
             if (g_placeholder) DeleteIcon(kPlaceholderIcon);
+            PanelDestroy();
             ClearStatus();   // Minibar hides its Devices block once Juice is gone
             PostQuitMessage(0);
             return 0;
@@ -1283,6 +1113,158 @@ void EnableDpiAwareness() {
 }
 
 }  // namespace
+
+// ---- what the Settings window (panel.cpp) shows and does ---------------------------------------------
+
+PanelModel BuildPanelModel() {
+    PanelModel m;
+    for (const KnownDevice& k : KnownDevices()) {
+        auto it = g_devs.find(k.key);
+        if (it != g_devs.end()) {
+            m.devices.push_back(RowFor(it->second));
+        } else {   // hidden and switched off right now
+            DevRow d;
+            d.key = k.key;
+            d.name = k.label;
+            d.hidden = true;
+            d.present = false;
+            d.tone = Tone::Stale;
+            m.devices.push_back(d);
+        }
+    }
+    // Shown devices in the widget's order first, then hidden ones.
+    std::stable_sort(m.devices.begin(), m.devices.end(), [](const DevRow& a, const DevRow& b) {
+        if (a.hidden != b.hidden) return !a.hidden;
+        if (KindOrder(a.kind) != KindOrder(b.kind)) return KindOrder(a.kind) < KindOrder(b.kind);
+        return a.name < b.name;
+    });
+    m.widget = g_widget && IsWindowVisible(g_widget);
+    m.onTop = g_set.onTop;
+    m.names = g_set.showNames;
+    m.smooth = g_set.smooth;
+    m.autostart = AutostartActive();
+    m.theme = g_set.theme;
+    m.accent = g_set.accent;
+    m.zoom = g_set.zoom;
+    m.iconStyle = g_set.iconStyle;
+    m.alertAt = g_set.alertAt;
+    m.version = L"1.5.0";
+    return m;
+}
+
+const Look& AppLook() { return g_look; }
+int AppZoom() { return g_set.zoom; }
+bool AppSmooth() { return g_set.smooth; }
+
+std::wstring PanelCurrentName(const std::wstring& key) {
+    auto it = g_devs.find(key);
+    if (it != g_devs.end()) return DisplayName(it->second);
+    auto n = g_names.find(key);
+    if (n != g_names.end()) return n->second;
+    auto h = g_hidden.find(key);
+    return h != g_hidden.end() ? h->second : L"";
+}
+
+void PanelRename(const std::wstring& key, const std::wstring& name) {
+    SetName(key, name);
+    DevicesChanged();
+}
+
+void PanelAction(const std::wstring& tag) {
+    auto arg = [&](const wchar_t* prefix) -> int {
+        size_t n = wcslen(prefix);
+        return tag.compare(0, n, prefix) == 0 ? _wtoi(tag.c_str() + n) : -1;
+    };
+    auto keyOf = [&](const wchar_t* prefix) -> std::wstring {
+        size_t n = wcslen(prefix);
+        return tag.compare(0, n, prefix) == 0 ? tag.substr(n) : L"";
+    };
+    if (tag == L"widget") {
+        g_set.widget = !(g_widget && IsWindowVisible(g_widget));
+        SetInt(L"Widget", g_set.widget);
+        ShowWidget(g_set.widget);
+    } else if (tag == L"ontop") {
+        g_set.onTop = !g_set.onTop;
+        SetInt(L"WidgetOnTop", g_set.onTop);
+        PlaceWidget(false, true);
+    } else if (tag == L"names") {
+        g_set.showNames = !g_set.showNames;
+        SetInt(L"WidgetNames", g_set.showNames);
+        PlaceWidget(false);
+    } else if (tag == L"smooth") {
+        g_set.smooth = !g_set.smooth;
+        SetInt(L"Smooth", g_set.smooth);
+        g_shown.clear();
+        RenderWidget();
+    } else if (tag == L"autostart") {
+        bool on = !AutostartActive();
+        g_set.autostart = on;
+        SetInt(L"Autostart", on);
+        SetAutostart(on);
+    } else if (int t = arg(L"theme:"); t >= 0 && t <= 2) {
+        if ((ThemeMode)t == g_set.theme) return;
+        g_set.theme = (ThemeMode)t;
+        SaveTheme();
+        LookChanged();
+        return;
+    } else if (int a = arg(L"accent:"); a >= 0 && a < (int)AccentPresets().size()) {
+        g_set.accent = AccentPresets()[a].color;
+        SaveAccent();
+        LookChanged();
+        return;
+    } else if (tag.compare(0, 10, L"accenthex:") == 0) {   // the custom colour picker's OK
+        gfx::ARGB c;
+        if (!ParseAccent(tag.substr(10), c) || c == g_set.accent) return;
+        g_set.accent = c;
+        SaveAccent();
+        LookChanged();
+        return;
+    } else if (int z = arg(L"zoom:"); z >= 0 && z < (int)ZoomSteps().size()) {
+        if (ZoomSteps()[z] == g_set.zoom) return;
+        g_set.zoom = ZoomSteps()[z];
+        SetInt(L"Zoom", g_set.zoom);
+        LookChanged();
+        return;
+    } else if (int st = arg(L"style:"); st == 0 || st == 1) {
+        g_set.iconStyle = st;
+        SetInt(L"IconStyle", st);
+        RefreshIcons(true);
+    } else if (int al = arg(L"alert:"); al >= 0 && al <= 5) {
+        const int steps[] = { 0, 10, 15, 20, 25, 30 };
+        g_set.alertAt = steps[al];
+        SetInt(L"AlertAt", g_set.alertAt);
+        g_alerted.clear();
+        RefreshIcons(true);
+        CheckAlerts();
+        RenderWidget();
+    } else if (tag == L"refresh") {
+        RequestPoll();
+    } else if (tag == L"diag") {
+        RequestDiagnostics();
+    } else if (tag == L"exit") {
+        DestroyWindow(g_msgWnd);
+        return;
+    } else if (std::wstring k = keyOf(L"hide:"); !k.empty()) {
+        SetHidden(k, true, PanelCurrentName(k));
+        DevicesChanged();
+        return;
+    } else if (std::wstring k2 = keyOf(L"show:"); !k2.empty()) {
+        SetHidden(k2, false, L"");
+        DevicesChanged();
+        return;
+    } else if (int zs = arg(L"zoomstep:"); zs == 0 || zs == 2) {   // Ctrl + wheel: 0 = smaller, 2 = bigger
+        const auto& steps = ZoomSteps();
+        auto it = std::find(steps.begin(), steps.end(), g_set.zoom);
+        int i = it == steps.end() ? 2 : (int)(it - steps.begin());
+        i = std::max(0, std::min((int)steps.size() - 1, i + (zs == 2 ? 1 : -1)));
+        if (steps[i] == g_set.zoom) return;
+        g_set.zoom = steps[i];
+        SetInt(L"Zoom", g_set.zoom);
+        LookChanged();
+        return;
+    }
+    PanelRefresh();
+}
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_inst = inst;
@@ -1311,7 +1293,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         // Only someone opening Juice by hand means "show the widget"; a startup launch must not.
         bool background = restarted || (cmdLine && wcsstr(cmdLine, L"--autostart"));
         HWND other = FindWindowW(kMsgClass, nullptr);
-        if (other && !background) PostMessageW(other, WM_APP_SHOW, 0, 0);
+        if (other && !background) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(other, &pid);
+            AllowSetForegroundWindow(pid);   // so its window can come to the front
+            PostMessageW(other, WM_APP_SHOW, 0, 0);
+        }
         return 0;
     }
 
@@ -1322,6 +1309,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_names = LoadSection(L"Names");
     g_hidden = LoadSection(L"Hidden");
     if (g_firstRun) SetInt(L"FirstRunDone", 1);
+    // Theme and Accent always sit in [Juice], so Minibar's Apply to all finds them there (it adds a missing
+    // key at the end of the file, which could be another section).
+    {
+        wchar_t probe[32] = {};
+        GetPrivateProfileStringW(kAppName, L"Theme", L"", probe, 32, IniPath().c_str());
+        if (!probe[0]) SaveTheme();
+        GetPrivateProfileStringW(kAppName, L"Accent", L"", probe, 32, IniPath().c_str());
+        if (!probe[0]) SaveAccent();
+    }
+    RebuildLook();
+    ThemeMenus();
     if (g_set.autostart && (g_firstRun || AutostartActive())) SetAutostart(true);  // keeps the path current if the app moved
     Log(L"Juice started%ls (data in %ls)", restarted ? L" after a restart" : L"", DataDir().c_str());
 
@@ -1337,6 +1335,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_msgWnd = CreateWindowExW(WS_EX_TOOLWINDOW, kMsgClass, kAppName, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(g_msgWnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
+    g_minibarTheme = RegisterWindowMessageW(L"Minibar.Theme.v1");
+    if (g_minibarTheme) ChangeWindowMessageFilterEx(g_msgWnd, g_minibarTheme, MSGFLT_ALLOW, nullptr);
 
     WNDCLASSEXW ww{ sizeof(ww) };
     ww.lpfnWndProc = WidgetProc;
@@ -1348,10 +1348,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_widget = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, kWidgetClass, L"Juice", WS_POPUP, 0, 0, 10, 10,
                                nullptr, nullptr, inst, nullptr);
     if (g_widget) {
-        SetLayeredWindowAttributes(g_widget, 0, 242, LWA_ALPHA);
-        DWORD corner = 2;  // DWMWCP_ROUND (Windows 11)
-        DwmSetWindowAttribute(g_widget, 33, &corner, sizeof(corner));
-        ApplyWidgetTheme();
         PlaceWidget(true, true);
         if (g_set.widget) ShowWindow(g_widget, SW_SHOWNOACTIVATE);
     }

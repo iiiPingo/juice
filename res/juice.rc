@@ -1,5 +1,8 @@
 #include <windows.h>
 1 ICON "juice.ico"
+// Lexend (SIL Open Font License, res/fonts/OFL.txt): the family font, built in so it needs no install.
+201 RCDATA "fonts/Lexend-Medium.ttf"
+202 RCDATA "fonts/Lexend-Bold.ttf"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "juice.manifest"
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION 1,5,0,0

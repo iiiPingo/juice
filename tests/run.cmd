@@ -1,5 +1,5 @@
 @echo off
-rem Builds and runs the status.txt and theme tests with Visual Studio. Exit code 0 = all passed.
+rem Builds and runs the status.txt and look tests with Visual Studio. Exit code 0 = all passed.
 setlocal
 cd /d "%~dp0"
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
@@ -9,7 +9,7 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /utf-8 /permissive- /DNOMINMAX /D_CRT_SE
 if errorlevel 1 exit /b 1
 out\status_test.exe
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /utf-8 /permissive- /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Foout\ theme_test.cpp ..\src\theme.cpp /Feout\theme_test.exe /link /SUBSYSTEM:CONSOLE user32.lib
+cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /utf-8 /permissive- /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I..\src /Foout\ look_test.cpp ..\src\gfx.cpp ..\src\look.cpp ..\src\glyphs.cpp ..\src\view.cpp /Feout\look_test.exe /link /SUBSYSTEM:CONSOLE gdiplus.lib user32.lib
 if errorlevel 1 exit /b 1
-out\theme_test.exe
+out\look_test.exe
 exit /b %errorlevel%

@@ -17,6 +17,9 @@
 #define NTDDI_VERSION 0x0A000006
 #endif
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <map>
@@ -24,7 +27,7 @@
 #include <string>
 #include <vector>
 
-enum class Kind { Headphones, Earbuds, Headset, Mouse, Gamepad, Keyboard, Other };
+#include "view.h"   // Kind, Sym, ThemeMode, Look and the drawing shared with the tests (no windows.h inside)
 
 // One reading from one poll.
 struct Reading {
@@ -56,14 +59,43 @@ std::wstring Fmt(const wchar_t* fmt, ...);
 bool IsJunkName(const std::wstring& name);  // garbage a sleeping device can report, e.g. "ZZZZZZZZ"
 ULONGLONG AwakeMs();             // milliseconds, not counting time the PC was asleep
 
-// ---- icons.cpp ----
-void IconsInit();
+// ---- icons.cpp (tray icons, fonts, pictures to windows) ----
+void IconsInit();      // GDI+ and the Lexend fonts built into Juice.exe
 void IconsShutdown();
 HICON MakeDeviceIcon(Kind kind, int pct, COLORREF fg, COLORREF fill, int size);
-HICON MakeGlyphIcon(Kind kind, COLORREF fg, int size);
 HICON MakeNumberIcon(const std::wstring& text, COLORREF color, int size);
-enum class Sym { BudLeft, BudRight, Case, Bolt, Moon };  // small status symbols for the widget
-HICON MakeSymbolIcon(Sym sym, COLORREF fg, int size);
+HICON ImageToIcon(gfx::Image& img);
+inline gfx::ARGB ToArgb(COLORREF c) { return gfx::Argb(255, GetRValue(c), GetGValue(c), GetBValue(c)); }
+inline COLORREF ToColorRef(gfx::ARGB c) { return RGB(gfx::R(c), gfx::G(c), gfx::B(c)); }
+
+// A 32-bit top-down DIB section that gfx draws straight into (the widget and the Settings window).
+struct Canvas32 {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    void* bits = nullptr;
+    int w = 0, h = 0;
+    std::unique_ptr<gfx::Image> img;
+    bool Ensure(int width, int height);   // keeps the bitmap when the size is the same
+    void Free();
+    ~Canvas32() { Free(); }
+};
+
+// ---- panel.cpp (the Settings window) ----
+// main.cpp supplies these, so the window never touches Juice's state directly.
+PanelModel BuildPanelModel();
+const Look& AppLook();
+int AppZoom();
+bool AppSmooth();
+void PanelAction(const std::wstring& tag);                       // a switch, choice or button was used
+void PanelRename(const std::wstring& key, const std::wstring& name);   // empty name = the device's own name
+std::wstring PanelCurrentName(const std::wstring& key);
+// The window itself.
+void PanelOpen(const std::wstring& renameKey = L"");   // shows (or brings forward) Settings; optionally starts a rename
+void PanelRefresh();     // the model changed: repaint
+void PanelRetheme();     // theme, accent or zoom changed
+bool PanelIsOpen();
+void PanelDestroy();
 
 // ---- hid.cpp ----
 struct HidInfo {
@@ -127,24 +159,6 @@ void RequestPoll();
 void RequestDiagnostics();                // posts msg with wParam=1 and a heap std::wstring* in lParam
 ULONGLONG PollerHeartbeat();
 bool StopPoller();                        // false if the thread is still running after the wait
-
-// ---- theme.cpp (widget and rename box: Dark, OLED, Light) ----
-enum class ThemeMode { Dark, Oled, Light };
-struct Palette {
-    ThemeMode mode;
-    bool light;                       // dark text on a light background (also picks the light tone colours)
-    COLORREF bg, field, border;       // border CLR_INVALID = Windows' own
-    COLORREF text, sub;
-    COLORREF glyph, glyphStale;
-    COLORREF pct;
-    COLORREF name, nameStale;
-    COLORREF track, fill, fillStale;
-    COLORREF part, partStale;
-    COLORREF moon;
-};
-ThemeMode ParseTheme(const wchar_t* s);   // "dark" / "oled" / "light", anything else = Dark
-const wchar_t* ThemeName(ThemeMode m);
-const Palette& PaletteFor(ThemeMode m);
 
 // ---- status.cpp (status.txt for Minibar's side menu) ----
 struct StatusDev {
