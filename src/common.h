@@ -97,6 +97,11 @@ void PanelRetheme();     // theme, accent or zoom changed
 bool PanelIsOpen();
 void PanelDestroy();
 
+// ---- menu.cpp (the right-click menu) ----
+// Shows the menu at the cursor and waits: the picked item's id, 0 when it was dismissed, -1 when its windows
+// couldn't be made (the caller then shows Windows' own menu).
+int RunMenu(HWND owner, const std::vector<MenuItem>& items);
+
 // ---- hid.cpp ----
 struct HidInfo {
     std::wstring path, product;

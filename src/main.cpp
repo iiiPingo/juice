@@ -812,40 +812,72 @@ void HandleDeviceCommand(const KnownDevice& d, int action) {
 
 // ---- menu -----------------------------------------------------------------------------------------
 
+// Windows' own menu with the same items: only used if Juice's menu windows couldn't be made.
+HMENU NativeMenu(const std::vector<MenuItem>& items) {
+    HMENU m = CreatePopupMenu();
+    for (auto& it : items) {
+        if (it.separator) {
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            continue;
+        }
+        UINT f = MF_STRING | (it.checked ? MF_CHECKED : 0) | (it.enabled ? 0 : MF_GRAYED);
+        if (!it.sub.empty()) AppendMenuW(m, (f & ~MF_STRING) | MF_POPUP, (UINT_PTR)NativeMenu(it.sub), MenuText(it.text).c_str());
+        else AppendMenuW(m, f, (UINT_PTR)it.id, MenuText(it.text).c_str());
+        if (it.bold) SetMenuDefaultItem(m, (UINT)it.id, FALSE);
+    }
+    return m;
+}
+
 void ShowMenu(HWND owner) {
     // Short: everything else lives in the Settings window ("Open Juice").
-    ThemeMenus();
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, IDM_OPEN, L"Open Juice");
-    SetMenuDefaultItem(m, IDM_OPEN, FALSE);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g_set.widget ? MF_CHECKED : 0), IDM_WIDGET, L"Show widget");
-    AppendMenuW(m, MF_STRING | (g_set.onTop ? MF_CHECKED : 0), IDM_ONTOP, L"Keep widget on top");
+    auto item = [](const wchar_t* text, int id, bool checked = false, bool enabled = true) {
+        MenuItem m;
+        m.text = text;
+        m.id = id;
+        m.checked = checked;
+        m.enabled = enabled;
+        return m;
+    };
+    MenuItem sep;
+    sep.separator = true;
+    std::vector<MenuItem> items;
+    items.push_back(item(L"Open Juice", IDM_OPEN));
+    items.back().bold = true;
+    items.push_back(sep);
+    items.push_back(item(L"Show widget", IDM_WIDGET, g_set.widget));
+    items.push_back(item(L"Keep widget on top", IDM_ONTOP, g_set.onTop));
     auto known = KnownDevices();
-    HMENU devices = CreatePopupMenu();
+    MenuItem devices = item(L"Devices", 0);
     for (size_t i = 0; i < known.size(); i++) {
         const KnownDevice& d = known[i];
-        HMENU sub = CreatePopupMenu();
-        UINT base = IDM_DEVICE + (UINT)i * 3;
-        AppendMenuW(sub, MF_STRING | (d.hidden ? MF_CHECKED : 0), base, L"Hidden");
-        AppendMenuW(sub, MF_STRING, base + 1, L"Rename...");
-        AppendMenuW(sub, MF_STRING | (g_names.count(d.key) ? 0 : MF_GRAYED), base + 2, L"Use original name");
-        std::wstring label = MenuText(d.label) + (d.hidden ? L"  (hidden)" : L"");
-        AppendMenuW(devices, MF_POPUP, (UINT_PTR)sub, label.c_str());
+        int base = IDM_DEVICE + (int)i * 3;
+        MenuItem dev = item(L"", 0);
+        dev.text = d.label + (d.hidden ? L"  (hidden)" : L"");
+        dev.sub.push_back(item(L"Hidden", base, d.hidden));
+        dev.sub.push_back(item(L"Rename...", base + 1));
+        dev.sub.push_back(item(L"Use original name", base + 2, false, g_names.count(d.key) != 0));
+        devices.sub.push_back(dev);
     }
-    if (known.empty()) AppendMenuW(devices, MF_STRING | MF_GRAYED, 0, L"No devices yet");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)devices, L"Devices");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_REFRESH, L"Refresh now");
-    AppendMenuW(m, MF_STRING, IDM_DIAG, L"Diagnostics...");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
-    POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(owner);
-    UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, owner, nullptr);
-    PostMessageW(owner, WM_NULL, 0, 0);
-    DestroyMenu(m);
+    if (known.empty()) devices.sub.push_back(item(L"No devices yet", 0, false, false));
+    items.push_back(devices);
+    items.push_back(sep);
+    items.push_back(item(L"Refresh now", IDM_REFRESH));
+    items.push_back(item(L"Diagnostics...", IDM_DIAG));
+    items.push_back(sep);
+    items.push_back(item(L"Exit", IDM_EXIT));
+
+    int got = RunMenu(owner, items);
+    UINT cmd = got > 0 ? (UINT)got : 0;
+    if (got < 0) {
+        ThemeMenus();
+        HMENU m = NativeMenu(items);
+        POINT pt;
+        GetCursorPos(&pt);
+        SetForegroundWindow(owner);
+        cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, owner, nullptr);
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyMenu(m);
+    }
     if (!cmd) return;
     if (cmd == IDM_OPEN) {
         PanelOpen();
@@ -1148,7 +1180,7 @@ PanelModel BuildPanelModel() {
     m.zoom = g_set.zoom;
     m.iconStyle = g_set.iconStyle;
     m.alertAt = g_set.alertAt;
-    m.version = L"1.6.0";
+    m.version = L"1.6.1";
     return m;
 }
 

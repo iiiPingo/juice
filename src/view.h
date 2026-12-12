@@ -90,6 +90,27 @@ gfx::RectF ScrollThumb(float viewW, float viewH, float contentH, float scrollY, 
 // The label a theme / zoom / alert / icon style choice shows.
 std::wstring AlertLabel(int v);
 
+// ---- right-click menu (tray icon and widget) ----
+// Juice's own menu in the premium look, in place of Windows' plain one: the theme's menu colours, an accent
+// check mark, rounded rows and a soft shadow. main.cpp fills the items; menu.cpp runs the windows.
+struct MenuItem {
+    std::wstring text;
+    int id = 0;                     // the command it gives back (0 = none)
+    bool separator = false, checked = false, enabled = true, bold = false;
+    std::vector<MenuItem> sub;      // a submenu that opens to the side
+    bool Selectable() const { return !separator && enabled; }
+};
+struct MenuLayout {
+    int w = 0, h = 0;               // the picture, shadow included
+    gfx::RectF card;                // the menu itself inside the picture
+    std::vector<gfx::RectF> rows;   // one per item, separators too
+};
+MenuLayout LayoutMenu(const std::vector<MenuItem>& items, float scale);
+// The item under (x, y) in picture coordinates, or -1 (outside, a separator's gap or the padding).
+int MenuItemAt(const MenuLayout& l, const std::vector<MenuItem>& items, float x, float y);
+// hot = the highlighted row, open = the row whose submenu is showing (also highlighted); -1 for none.
+void PaintMenu(gfx::Image& img, const MenuLayout& l, const std::vector<MenuItem>& items, const Look& L, float scale, int hot, int open);
+
 // ---- keymode (focus rings only after the keyboard was used) ----
 // Windows hands focus around on its own (activation, popups closing); a ring then looks like a stray outline.
 // Rings show only after Tab or an arrow key (without Alt or Win) and hide on any mouse press.

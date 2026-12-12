@@ -914,3 +914,115 @@ void PaintPanel(Image& img, const PanelModel& m, const Look& L, float s, std::ve
         g.Fill(r, r.w / 2, L.light ? Argb(70 + (int)(50 * hv), 0, 0, 0) : Argb(70 + (int)(60 * hv), 255, 255, 255));
     }
 }
+
+// ================================================================== right-click menu
+
+namespace {
+// Logical sizes (times the scale). Rows are 32 tall like Windows 11's own menus; the shadow needs a margin
+// of see-through picture around the card.
+const float kMenuShadow = 12, kMenuPad = 4, kMenuRow = 32, kMenuSep = 9, kMenuRadius = 8, kMenuMinW = 184, kMenuMaxW = 340;
+const float kMenuCheckX = 12, kMenuTextX = 36, kMenuSubW = 30, kMenuEndPad = 18;
+
+Font& MenuFont(bool bold, float s) { return F(bold, 13 * s); }
+
+bool AnySub(const std::vector<MenuItem>& items) {
+    for (auto& it : items)
+        if (!it.sub.empty()) return true;
+    return false;
+}
+
+// The check mark and the submenu chevron are drawn from strokes, exactly centred on their row, at any scale.
+void MenuCheck(Paint& g, float cx, float cy, ARGB c, float s) {
+    float u = 4.6f * s;
+    PointF p[3] = { { cx - u, cy + 0.1f * u }, { cx - 0.32f * u, cy + 0.78f * u }, { cx + u, cy - 0.78f * u } };
+    Path path(false);
+    path.Start();
+    path.Line(p[0].x, p[0].y, p[1].x, p[1].y);
+    path.Line(p[1].x, p[1].y, p[2].x, p[2].y);
+    g.StrokePath(path, c, 1.8f * s, true);
+}
+
+void MenuChevron(Paint& g, float cx, float cy, ARGB c, float s) {
+    float u = 3.4f * s;
+    Path path(false);
+    path.Start();
+    path.Line(cx - u * 0.45f, cy - u, cx + u * 0.55f, cy);
+    path.Line(cx + u * 0.55f, cy, cx - u * 0.45f, cy + u);
+    g.StrokePath(path, c, 1.5f * s, true);
+}
+}  // namespace
+
+MenuLayout LayoutMenu(const std::vector<MenuItem>& items, float s) {
+    MenuLayout l;
+    float textW = 0;
+    for (auto& it : items)
+        if (!it.separator) textW = std::max(textW, Measure(it.text, MenuFont(it.bold, s)).w);
+    float right = (AnySub(items) ? kMenuSubW : kMenuEndPad) * s;
+    float cw = std::ceil(std::min(kMenuMaxW * s, std::max(kMenuMinW * s, kMenuPad * s + kMenuTextX * s + textW + right + kMenuPad * s)));
+    float m = std::ceil(kMenuShadow * s);
+    float y = m + kMenuPad * s;
+    for (auto& it : items) {
+        float h = (it.separator ? kMenuSep : kMenuRow) * s;
+        l.rows.push_back({ m + kMenuPad * s, std::round(y), cw - 2 * kMenuPad * s, std::round(y + h) - std::round(y) });
+        y += h;
+    }
+    float ch = std::ceil(y + kMenuPad * s - m);
+    l.card = { m, m, cw, ch };
+    l.w = (int)(cw + 2 * m);
+    l.h = (int)(ch + 2 * m);
+    return l;
+}
+
+int MenuItemAt(const MenuLayout& l, const std::vector<MenuItem>& items, float x, float y) {
+    if (!l.card.Has(x, y)) return -1;
+    for (size_t i = 0; i < items.size() && i < l.rows.size(); i++)
+        if (!items[i].separator && y >= l.rows[i].y && y < l.rows[i].B()) return (int)i;
+    return -1;
+}
+
+void PaintMenu(Image& img, const MenuLayout& l, const std::vector<MenuItem>& items, const Look& L, float s, int hot, int open) {
+    Paint g(img);
+    g.Clear(0);
+    const RectF& c = l.card;
+    float rad = kMenuRadius * s;
+    // A soft shadow under the card, a little lower than it, so the menu lifts off whatever is behind.
+    {
+        int steps = 6;
+        float spread = (kMenuShadow - 2) * s;
+        int strength = L.light ? 26 : 70;
+        for (int i = steps; i >= 1; i--) {
+            float d = spread * i / steps;
+            int a = strength * (steps - i + 1) / (steps * (steps + 1) / 2);
+            g.Fill({ c.x - d, c.y - d + 2 * s, c.w + 2 * d, c.h + 2 * d }, rad + d, Argb(a, 0, 0, 0));
+        }
+    }
+    g.Fill(c, rad, L.menuBack);
+    // The lit edge of the family's glass cards: brighter along the top, the theme's menu edge further down.
+    g.StrokeV(c.Inset(0.5f), rad - 0.5f, L.light ? L.menuEdge : Mix(L.menuEdge, L.edgeTop, 0.55f), L.menuEdge, 1);
+    Font& normal = MenuFont(false, s);
+    Font& bold = MenuFont(true, s);
+    bool subs = AnySub(items);
+    for (size_t i = 0; i < items.size() && i < l.rows.size(); i++) {
+        const MenuItem& it = items[i];
+        RectF r = l.rows[i];
+        if (it.separator) {
+            float inset = 10 * s;
+            g.FillRect({ r.x + inset, std::round(r.CY()), r.w - 2 * inset, std::max(1.f, std::round(s)) }, L.menuSep);
+            continue;
+        }
+        bool lit = (int)i == hot || (int)i == open;
+        if (lit && it.enabled) {
+            g.Fill(r, 6 * s, L.menuHi);
+            // a short accent stroke at the row's left edge: the same marker as the Settings page's choices
+            float bh = std::round(14 * s), bw = std::max(2.f, std::round(3 * s));
+            g.Fill({ r.x + 1 * s, std::round(r.CY() - bh / 2), bw, bh }, bw / 2, L.light ? L.accentText : L.accent);
+        }
+        ARGB tc = !it.enabled ? L.dim : L.text;
+        if (it.checked) MenuCheck(g, r.x + (kMenuCheckX + 6) * s, r.CY(), it.enabled ? (L.light ? L.accentText : L.accent) : L.dim, s);
+        float tx = r.x + kMenuTextX * s;
+        float right = (subs ? kMenuSubW : kMenuEndPad) * s;
+        TextOpts o;
+        g.Text(it.text, it.bold ? bold : normal, { tx, r.y, r.R() - right - tx + 4 * s, r.h }, tc, o);
+        if (!it.sub.empty()) MenuChevron(g, r.R() - 14 * s, r.CY(), it.enabled ? L.sub : L.dim, s);
+    }
+}

@@ -235,6 +235,50 @@ int main() {
         CHECK(k.on, "arrow does");
     }
 
+    // ---- the right-click menu: every row fits, nothing overlaps, the right row answers the pointer ----
+    for (float sc : { 1.0f, 1.25f, 1.5f, 2.0f }) {
+        std::vector<MenuItem> items;
+        auto add = [&](const wchar_t* t, int id, bool sep = false, bool en = true) {
+            MenuItem m;
+            m.text = t;
+            m.id = id;
+            m.separator = sep;
+            m.enabled = en;
+            items.push_back(m);
+        };
+        add(L"Open Juice", 100);
+        items.back().bold = true;
+        add(L"", 0, true);
+        add(L"Show widget", 101);
+        add(L"Keep widget on top", 102);
+        add(L"Devices", 0);
+        add(L"x", 1000);
+        items[4].sub = { items.back() };
+        items.pop_back();
+        add(L"", 0, true);
+        add(L"Refresh now", 103);
+        add(L"Diagnostics...", 104, false, false);
+        MenuLayout l = LayoutMenu(items, sc);
+        CHECK(l.rows.size() == items.size(), "a row per item");
+        CHECK(l.card.x > 0 && l.card.y > 0 && l.card.R() <= l.w && l.card.B() <= l.h, "card inside its picture at %.2f", sc);
+        for (size_t i = 0; i < items.size(); i++) {
+            const RectF& r = l.rows[i];
+            CHECK(r.x >= l.card.x && r.R() <= l.card.R() + 0.01f && r.y >= l.card.y && r.B() <= l.card.B() + 0.01f, "row %d inside the card at %.2f", (int)i, sc);
+            if (i) CHECK(r.y >= l.rows[i - 1].B() - 0.01f, "rows don't overlap (%d) at %.2f", (int)i, sc);
+            int at = MenuItemAt(l, items, r.CX(), r.CY());
+            if (items[i].separator) CHECK(at == -1, "a separator answers nothing");
+            else CHECK(at == (int)i, "row %d answers its middle at %.2f (got %d)", (int)i, sc, at);
+            if (!items[i].separator) CHECK(r.h >= 30 * sc, "rows are tall enough to hit (%d)", (int)i);
+        }
+        CHECK(MenuItemAt(l, items, 1, 1) == -1, "the shadow answers nothing");
+        CHECK(l.card.w >= 184 * sc - 1, "menu at least its minimum width");
+        Image img(l.w, l.h);
+        Look L = MakeLook(ThemeMode::Dark, kJuiceGreen);
+        PaintMenu(img, l, items, L, sc, 2, -1);
+        CHECK(img.Alpha(0, 0) == 0, "corner of the shadow margin stays see-through");
+        CHECK(img.Alpha((int)l.card.CX(), (int)l.card.CY()) == 255, "the card is solid");
+    }
+
     std::printf("%d checks, %d failed\n", g_count, g_fail);
     return g_fail ? 1 : 0;
 }

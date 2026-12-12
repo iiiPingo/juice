@@ -152,6 +152,56 @@ std::vector<DevRow> SampleDevices() {
     return v;
 }
 
+// The tray menu as Juice builds it (main.cpp's ShowMenu): Devices > a device > its three actions.
+std::vector<MenuItem> SampleMenu() {
+    auto item = [](const wchar_t* t, int id, bool checked = false, bool enabled = true) {
+        MenuItem m;
+        m.text = t;
+        m.id = id;
+        m.checked = checked;
+        m.enabled = enabled;
+        return m;
+    };
+    MenuItem sep;
+    sep.separator = true;
+    std::vector<MenuItem> v;
+    v.push_back(item(L"Open Juice", 100));
+    v.back().bold = true;
+    v.push_back(sep);
+    v.push_back(item(L"Show widget", 101, true));
+    v.push_back(item(L"Keep widget on top", 102, true));
+    MenuItem devices = item(L"Devices", 0);
+    const wchar_t* names[] = { L"Anas's AirPods Pro", L"MX Master 3S", L"Xbox Wireless Controller", L"G Pro X Headset  (hidden)" };
+    for (int i = 0; i < 4; i++) {
+        MenuItem d = item(names[i], 0);
+        d.sub.push_back(item(L"Hidden", 1000 + 3 * i, i == 3));
+        d.sub.push_back(item(L"Rename...", 1001 + 3 * i));
+        d.sub.push_back(item(L"Use original name", 1002 + 3 * i, false, i == 0));
+        devices.sub.push_back(d);
+    }
+    v.push_back(devices);
+    v.push_back(sep);
+    v.push_back(item(L"Refresh now", 103));
+    v.push_back(item(L"Diagnostics...", 104));
+    v.push_back(sep);
+    v.push_back(item(L"Exit", 105));
+    return v;
+}
+
+// Lays one menu picture onto the sheet at (x, y) (its own see-through shadow blended over what is there).
+void Blit(Image& sheet, Image& m, int x, int y) {
+    for (int j = 0; j < m.h; j++)
+        for (int i = 0; i < m.w; i++) {
+            int sx = x + i, sy = y + j;
+            if (sx < 0 || sy < 0 || sx >= sheet.w || sy >= sheet.h) continue;
+            uint32_t p = m.At(i, j);
+            uint32_t& d = sheet.At(sx, sy);
+            int inv = 255 - (int)(p >> 24);
+            auto ch = [&](int sh) { return (((p >> sh) & 255) + ((d >> sh) & 255) * inv / 255) & 255; };
+            d = 0xFF000000u | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+        }
+}
+
 struct Scene {
     ThemeMode mode;
     ARGB accent;
@@ -313,6 +363,48 @@ int main(int argc, char** argv) {
                 }
             char fn[256];
             snprintf(fn, sizeof fn, "%s/tray-icons-%s.png", out.c_str(), light ? "light" : "dark");
+            files += SavePng(sheet, fn);
+        }
+    }
+    // the right-click menu in each theme: the root menu, Devices open, one device's actions open
+    {
+        struct M {
+            ThemeMode mode;
+            ARGB accent;
+            float scale;
+            const char* name;
+        } ms[] = { { ThemeMode::Dark, kJuiceGreen, 1.0f, "menu-dark" },
+                   { ThemeMode::Oled, kJuiceGreen, 1.0f, "menu-oled" },
+                   { ThemeMode::Light, kJuiceGreen, 1.0f, "menu-light" },
+                   { ThemeMode::Dark, Argb(255, 0xB0, 0x7C, 0xFF), 1.5f, "menu-dark-ube-150" },
+                   { ThemeMode::Light, Argb(255, 0xFF, 0x8A, 0x3D), 1.5f, "menu-light-tangerine-150" } };
+        for (auto& mc : ms) {
+            Look L = MakeLook(mc.mode, mc.accent);
+            float s = mc.scale;
+            auto root = SampleMenu();
+            auto& devices = root[4].sub;
+            auto& acts = devices[0].sub;
+            MenuLayout l0 = LayoutMenu(root, s), l1 = LayoutMenu(devices, s), l2 = LayoutMenu(acts, s);
+            // placed the way menu.cpp places them: a submenu beside its parent, its first row level with the parent's row
+            int x0 = (int)(20 * s), y0 = (int)(20 * s);
+            int x1 = x0 + (int)(l0.card.R() + 2 * s - l1.card.x);
+            int y1 = y0 + (int)(l0.rows[4].y - l1.rows[0].y);
+            int x2 = x1 + (int)(l1.card.R() + 2 * s - l2.card.x);
+            int y2 = y1 + (int)(l1.rows[0].y - l2.rows[0].y);
+            Image sheet(x2 + l2.w + (int)(20 * s), std::max(y0 + l0.h, y2 + l2.h) + (int)(20 * s));
+            {
+                Paint g(sheet);
+                g.Clear(mc.mode == ThemeMode::Light ? 0xFFDAD8E2u : 0xFF2A2A30u);   // a desktop behind the menu
+            }
+            Image m0(l0.w, l0.h), m1(l1.w, l1.h), m2(l2.w, l2.h);
+            PaintMenu(m0, l0, root, L, s, 4, 4);
+            PaintMenu(m1, l1, devices, L, s, 0, 0);
+            PaintMenu(m2, l2, acts, L, s, 1, -1);
+            Blit(sheet, m0, x0, y0);
+            Blit(sheet, m1, x1, y1);
+            Blit(sheet, m2, x2, y2);
+            char fn[256];
+            snprintf(fn, sizeof fn, "%s/%s.png", out.c_str(), mc.name);
             files += SavePng(sheet, fn);
         }
     }
