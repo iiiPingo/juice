@@ -97,6 +97,8 @@ St GDIPAPI GdipMeasureString(H g, const char16_t* s, int len, H font, const GpRe
 
 namespace gfx {
 
+SizeF MeasureNow(const std::wstring& s, Font& f, float maxW);
+
 namespace {
 enum { kPARGB = 0x000E200B };
 enum { kUnitPixel = 2, kUnitWorld = 0 };
@@ -165,6 +167,9 @@ void PickFallbacks() {
 H g_measureG = nullptr;
 Image* g_measureImg = nullptr;
 H g_fmtBase = nullptr;
+// Measured sizes, kept: the Settings page lays itself out on every frame of a hover fade or a scroll, and the
+// same few dozen labels were measured again each time (GdipMeasureString was a large share of a frame).
+std::unordered_map<std::u16string, SizeF> g_measured;
 
 H Format(const TextOpts& o, bool measure) {
     H f = nullptr;
@@ -258,6 +263,7 @@ bool AddFontMemory(const void* data, int size, bool bold) {
     void* keep = ::operator new((size_t)size);
     memcpy(keep, data, (size_t)size);
     bool ok = GdipPrivateAddMemoryFont(g_coll[i], keep, size) == 0;
+    g_measured.clear();
     PickFamily(i);
     return ok;
 }
@@ -268,6 +274,7 @@ bool AddFontFile(const std::wstring& path, bool bold) {
     if (!g_coll[i]) return false;
     std::u16string p = U16(path);
     bool ok = GdipPrivateAddFontFile(g_coll[i], p.c_str()) == 0;
+    g_measured.clear();
     PickFamily(i);
     return ok;
 }
@@ -382,7 +389,7 @@ void Path::Polygon(const PointF* pts, int n) {
 void Path::Start() { GdipStartPathFigure(h); }
 void Path::Close() { GdipClosePathFigure(h); }
 
-Paint::Paint(Image& img, bool clearType) {
+Paint::Paint(Image& img, bool clearType) : vw_((float)img.w), vh_((float)img.h) {
     GdipGetImageGraphicsContext(img.bmp, &h);
     if (!h) return;
     GdipSetSmoothingMode(h, 4);        // anti-alias
@@ -400,27 +407,28 @@ Paint::~Paint() {
 void Paint::Clear(ARGB c) { GdipGraphicsClear(h, c); }
 
 void Paint::FillRect(const RectF& r, ARGB c) {
+    if (Off(r, 2)) return;
     H b = Brush(c);
     GdipFillRectangle(h, b, r.x, r.y, r.w, r.h);
     GdipDeleteBrush(b);
 }
 
 void Paint::Fill(const RectF& r, float rad, ARGB c) {
-    if (r.w < 0.5f || r.h < 0.5f || !A(c)) return;
+    if (r.w < 0.5f || r.h < 0.5f || !A(c) || Off(r, 2)) return;
     Path p;
     p.Round(r, rad);
     FillPath(p, c);
 }
 
 void Paint::FillV(const RectF& r, float rad, ARGB top, ARGB bottom) {
-    if (r.w < 0.5f || r.h < 0.5f) return;
+    if (r.w < 0.5f || r.h < 0.5f || Off(r, 2)) return;
     Path p;
     p.Round(r, rad);
     FillPathV(p, r, top, bottom);
 }
 
 void Paint::FillH(const RectF& r, float rad, ARGB left, ARGB right) {
-    if (r.w < 0.5f || r.h < 0.5f) return;
+    if (r.w < 0.5f || r.h < 0.5f || Off(r, 2)) return;
     Path p;
     p.Round(r, rad);
     H b = LineBrush(r.x - 0.5f, 0, r.R() + 0.5f, 0, left, right);
@@ -429,14 +437,14 @@ void Paint::FillH(const RectF& r, float rad, ARGB left, ARGB right) {
 }
 
 void Paint::Stroke(const RectF& r, float rad, ARGB c, float width) {
-    if (r.w < 1 || r.h < 1 || !A(c)) return;
+    if (r.w < 1 || r.h < 1 || !A(c) || Off(r, width + 2)) return;
     Path p;
     p.Round(r, rad);
     StrokePath(p, c, width);
 }
 
 void Paint::StrokeV(const RectF& r, float rad, ARGB top, ARGB bottom, float width) {
-    if (r.w < 1 || r.h < 1) return;
+    if (r.w < 1 || r.h < 1 || Off(r, width + 2)) return;
     Path p;
     p.Round(r, rad);
     H b = LineBrush(0, r.y - 1, 0, r.B() + 1, top, bottom);
@@ -477,18 +485,21 @@ void Paint::StrokePath(Path& p, ARGB c, float width, bool roundCaps) {
 }
 
 void Paint::FillEllipse(const RectF& r, ARGB c) {
+    if (Off(r, 2)) return;
     H b = Brush(c);
     GdipFillEllipse(h, b, r.x, r.y, r.w, r.h);
     GdipDeleteBrush(b);
 }
 
 void Paint::StrokeEllipse(const RectF& r, ARGB c, float width) {
+    if (Off(r, width + 2)) return;
     H pen = MakePen(c, width, false);
     GdipDrawEllipse(h, pen, r.x, r.y, r.w, r.h);
     GdipDeletePen(pen);
 }
 
 void Paint::Arc(const RectF& r, float start, float sweep, ARGB c, float width, bool roundCaps) {
+    if (Off(r, width + 2)) return;
     H pen = MakePen(c, width, roundCaps);
     GdipDrawArc(h, pen, r.x, r.y, r.w, r.h, start, sweep);
     GdipDeletePen(pen);
@@ -573,7 +584,7 @@ Ink InkSpan(const std::wstring& t, const std::u16string& u, Font& f, int hint) {
 }  // namespace
 
 void Paint::Text(const std::wstring& s, Font& f, const RectF& r, ARGB c, const TextOpts& o) {
-    if (s.empty() || !f.h || r.w <= 0) return;
+    if (s.empty() || !f.h || r.w <= 0 || Off(r, f.px * 2 + 4)) return;
     std::wstring t = s;
     if (!o.wrap && o.ellipsis) t = Fit(s, f, r.w);   // done here, the same on both systems
     std::u16string u = U16(t);
@@ -606,17 +617,21 @@ void Paint::Text(const std::wstring& s, Font& f, const RectF& r, ARGB c, const T
 }
 
 void Paint::Image_(Image& img, const RectF& r) {
-    if (img.bmp) GdipDrawImageRect(h, img.bmp, r.x, r.y, r.w, r.h);
+    if (img.bmp && !Off(r, 2)) GdipDrawImageRect(h, img.bmp, r.x, r.y, r.w, r.h);
 }
 
 void Paint::Copy(Image& img, float x, float y) {
-    if (!img.bmp) return;
+    if (!img.bmp || Off({ x, y, (float)img.w, (float)img.h }, 2)) return;
     GdipSetInterpolationMode(h, 5);   // nearest neighbour: an exact copy
     GdipDrawImageRect(h, img.bmp, std::round(x), std::round(y), (REAL)img.w, (REAL)img.h);
     GdipSetInterpolationMode(h, 7);
 }
 
-void Paint::Translate(float dx, float dy) { GdipTranslateWorldTransform(h, dx, dy, 1); }
+void Paint::Translate(float dx, float dy) {
+    GdipTranslateWorldTransform(h, dx, dy, 1);
+    tx_ += dx;
+    ty_ += dy;
+}
 
 void Paint::ClipRound(const RectF& r, float rad) {
     Path p;
@@ -644,6 +659,19 @@ std::wstring Fit(const std::wstring& s, Font& f, float maxW) {
 }
 
 SizeF Measure(const std::wstring& s, Font& f, float maxW) {
+    if (s.empty() || !f.h) return { 0, f.px * 1.25f };
+    std::u16string key = U16(s);
+    key += u'\x1f';
+    for (char c : std::to_string((int)std::lround(f.px * 100)) + (f.bold ? "b" : "m") + std::to_string((int)std::lround(maxW * 10))) key += (char16_t)c;
+    auto hit = g_measured.find(key);
+    if (hit != g_measured.end()) return hit->second;
+    SizeF out = MeasureNow(s, f, maxW);
+    if (g_measured.size() > 4096) g_measured.clear();
+    g_measured.emplace(std::move(key), out);
+    return out;
+}
+
+SizeF MeasureNow(const std::wstring& s, Font& f, float maxW) {
     if (s.empty() || !f.h) return { 0, f.px * 1.25f };
     if (!g_measureG) {
         g_measureImg = new Image(4, 4);

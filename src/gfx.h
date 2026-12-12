@@ -134,6 +134,15 @@ public:
     void NoClip();
     void* h = nullptr;
     int hint = 4;   // text rendering hint in use (4 anti-alias, 5 ClearType)
+
+private:
+    // Drawing that lands wholly outside the picture is skipped: the Settings page is taller than its window,
+    // and building GDI+ paths, brushes and text for the cards scrolled out of sight was wasted work every frame.
+    bool Off(const RectF& r, float margin) const {
+        float x = r.x + tx_, y = r.y + ty_;
+        return x - margin >= vw_ || y - margin >= vh_ || x + r.w + margin <= 0 || y + r.h + margin <= 0;
+    }
+    float tx_ = 0, ty_ = 0, vw_ = 0, vh_ = 0;
 };
 
 // Text size on one line (maxW <= 0) or wrapped to maxW.

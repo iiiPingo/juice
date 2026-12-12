@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
+#include <tuple>
 
 using namespace gfx;
 
@@ -44,18 +46,29 @@ void BarColors(const Look& L, Tone t, ARGB& left, ARGB& right) {
 }
 
 // A glyph drawn at whole pixels into its own small picture, then copied 1:1 (stays crisp at any scale).
+// The small pictures are kept: drawing each glyph again for every frame of a glide was wasted work.
+Image& KeptSymbol(int what, ARGB c, int s, void (*draw)(Image&, int, ARGB, int)) {
+    static std::map<std::tuple<int, ARGB, int>, std::unique_ptr<Image>> kept;
+    auto key = std::make_tuple(what, c, s);
+    auto it = kept.find(key);
+    if (it != kept.end()) return *it->second;
+    if (kept.size() > 256) kept.clear();
+    Image* img = new Image(s, s);
+    draw(*img, what, c, s);
+    kept[key].reset(img);
+    return *img;
+}
+
 void Glyph(Paint& g, Kind k, ARGB c, float x, float y, float side) {
     int px = (int)std::lround(x), py = (int)std::lround(y), s = std::max(4, (int)std::lround(side));
-    Image tmp(s, s);
-    DrawGlyph(tmp, k, c, 0, 0, (float)s);
-    g.Copy(tmp, (float)px, (float)py);
+    Image& img = KeptSymbol((int)k, c, s, [](Image& im, int w, ARGB cc, int ss) { DrawGlyph(im, (Kind)w, cc, 0, 0, (float)ss); });
+    g.Copy(img, (float)px, (float)py);
 }
 
 void Symbol(Paint& g, Sym sym, ARGB c, float x, float y, float side) {
     int px = (int)std::lround(x), py = (int)std::lround(y), s = std::max(4, (int)std::lround(side));
-    Image tmp(s, s);
-    DrawSymbol(tmp, sym, c, 0, 0, (float)s);
-    g.Copy(tmp, (float)px, (float)py);
+    Image& img = KeptSymbol(100 + (int)sym, c, s, [](Image& im, int w, ARGB cc, int ss) { DrawSymbol(im, (Sym)(w - 100), cc, 0, 0, (float)ss); });
+    g.Copy(img, (float)px, (float)py);
 }
 
 }  // namespace
@@ -89,22 +102,26 @@ void WidgetSize(const WidgetModel& m, float s, int& w, int& h) {
     h = (int)std::ceil(lh * s);
 }
 
-void PaintWidget(Image& img, const WidgetModel& m, const Look& L, float s) {
-    for (int y = 0; y < img.h; y++)
-        for (int x = 0; x < img.w; x++) img.At(x, y) = 0;
+namespace {
+// Draws the widget into img. base: everything but the level bars; bars: only the level bars. The bars sit
+// on their own strip of each tile (nothing else overlaps them), so drawing them last changes no pixel.
+void WidgetLayer(Image& img, const WidgetModel& m, const Look& L, float s, bool base, bool bars) {
     Paint g(img);
     RectF win{ 0, 0, (float)img.w, (float)img.h };
     float rad = kWRadius * s;
-    g.ClipRound(win, rad);
-    g.Copy(CachedCanvas(img.w, img.h, L), 0, 0);
-    g.NoClip();
-    // lit outer edge: the window reads as a sheet of glass, not a flat box
-    g.StrokeV(win.Inset(0.5f), rad - 0.5f, L.light ? Argb(255, 255, 255, 255) : Argb(46, 255, 255, 255),
-              L.light ? Argb(40, 0, 0, 0) : Argb(14, 255, 255, 255), 1.f);
+    if (base) {
+        g.ClipRound(win, rad);
+        g.Copy(CachedCanvas(img.w, img.h, L), 0, 0);
+        g.NoClip();
+        // lit outer edge: the window reads as a sheet of glass, not a flat box
+        g.StrokeV(win.Inset(0.5f), rad - 0.5f, L.light ? Argb(255, 255, 255, 255) : Argb(46, 255, 255, 255),
+                  L.light ? Argb(40, 0, 0, 0) : Argb(14, 255, 255, 255), 1.f);
+    }
 
     float pad = kWPad * s, y = pad;
     float x0 = pad, x1 = img.w - pad;
     if (m.rows.empty()) {
+        if (!base) return;
         RectF t{ x0, y, x1 - x0, 48 * s };
         PaintGlass(g, t, kTileRadius * s, L);
         TextOpts o;
@@ -113,48 +130,54 @@ void PaintWidget(Image& img, const WidgetModel& m, const Look& L, float s) {
         return;
     }
     for (const DevRow& r : m.rows) {
-        float th = TileHeight(r, m.showNames) * s, base = TileBase(m.showNames) * s;
+        float th = TileHeight(r, m.showNames) * s, base_ = TileBase(m.showNames) * s;
         RectF tile{ x0, y, x1 - x0, th };
-        PaintGlass(g, tile, kTileRadius * s, L);
+        if (base) PaintGlass(g, tile, kTileRadius * s, L);
 
         // the device's symbol on a small tinted chip
         float chip = 32 * s;
-        RectF c{ tile.x + 8 * s, tile.y + (base - chip) / 2, chip, chip };
-        g.Fill(c, 10 * s, ToneTint(L, r.tone));
-        float gs = 20 * s;
-        Glyph(g, r.kind, r.stale ? L.stale : L.text, c.CX() - gs / 2, c.CY() - gs / 2, gs);
+        RectF c{ tile.x + 8 * s, tile.y + (base_ - chip) / 2, chip, chip };
+        if (base) {
+            g.Fill(c, 10 * s, ToneTint(L, r.tone));
+            float gs = 20 * s;
+            Glyph(g, r.kind, r.stale ? L.stale : L.text, c.CX() - gs / 2, c.CY() - gs / 2, gs);
+        }
 
         // percent in a fixed column so every bar lines up
         float pctW = 46 * s;
-        RectF p{ tile.R() - 12 * s - pctW, tile.y, pctW, base };
-        TextOpts right;
-        right.align = Align::Right;
-        right.ellipsis = false;
-        g.Text(Pct(r.percent), F(true, 15 * s), p, r.tone == Tone::Normal ? L.text : ToneColor(L, r.tone), right);
+        RectF p{ tile.R() - 12 * s - pctW, tile.y, pctW, base_ };
+        if (base) {
+            TextOpts right;
+            right.align = Align::Right;
+            right.ellipsis = false;
+            g.Text(Pct(r.percent), F(true, 15 * s), p, r.tone == Tone::Normal ? L.text : ToneColor(L, r.tone), right);
+        }
 
         float bx0 = c.R() + 10 * s, bx1 = p.x - 8 * s;
         float ss = 13 * s;
         if (r.stale || r.charging) {
-            Symbol(g, r.stale ? Sym::Moon : Sym::Bolt, r.stale ? L.stale : L.charge, bx1 - ss, tile.y + (base - ss) / 2, ss);
+            if (base) Symbol(g, r.stale ? Sym::Moon : Sym::Bolt, r.stale ? L.stale : L.charge, bx1 - ss, tile.y + (base_ - ss) / 2, ss);
             bx1 -= ss + 6 * s;
         }
         float barH = (m.showNames ? 6 : 7) * s;
-        float barY = m.showNames ? tile.y + 33 * s : tile.y + (base - barH) / 2;
-        if (m.showNames)
+        float barY = m.showNames ? tile.y + 33 * s : tile.y + (base_ - barH) / 2;
+        if (base && m.showNames)
             g.Text(r.name, F(false, 12.5f * s), { bx0, tile.y + 9 * s, bx1 - bx0, 18 * s }, r.stale ? L.dim : L.text);
-        ARGB a, b;
-        BarColors(L, r.tone, a, b);
-        float lvl = r.shown >= 0 ? r.shown : (float)r.percent;
-        PaintBar(g, { bx0, barY, std::max(barH, bx1 - bx0), barH }, std::max(0.f, lvl) / 100.f, b, a, L, r.tone != Tone::Stale);
+        if (bars) {
+            ARGB a, b;
+            BarColors(L, r.tone, a, b);
+            float lvl = r.shown >= 0 ? r.shown : (float)r.percent;
+            PaintBar(g, { bx0, barY, std::max(barH, bx1 - bx0), barH }, std::max(0.f, lvl) / 100.f, b, a, L, r.tone != Tone::Stale);
+        }
 
-        if (r.buds) {
+        if (base && r.buds) {
             struct Part {
                 Sym sym;
                 int v;
                 bool chg;
             } parts[] = { { Sym::BudLeft, r.left, r.leftChg }, { Sym::BudRight, r.right, r.rightChg }, { Sym::Case, r.box, r.boxChg } };
             float rx0 = tile.x + 12 * s, colW = (tile.w - 24 * s) / 3;
-            float rowTop = tile.y + base - 6 * s, rowH = 24 * s;
+            float rowTop = tile.y + base_ - 6 * s, rowH = 24 * s;
             float is = 14 * s, bs = 11 * s;
             ARGB pc = r.stale ? L.stale : L.sub;
             Font& f = F(false, 11.5f * s);
@@ -171,6 +194,49 @@ void PaintWidget(Image& img, const WidgetModel& m, const Look& L, float s) {
         }
         y += th + kWGap * s;
     }
+}
+
+bool SameRow(const DevRow& a, const DevRow& b) {
+    // everything the base picture shows (the glide position, shown, is drawn on top every frame)
+    return a.key == b.key && a.name == b.name && a.kind == b.kind && a.percent == b.percent && a.charging == b.charging &&
+           a.stale == b.stale && a.buds == b.buds && a.left == b.left && a.right == b.right && a.box == b.box &&
+           a.leftChg == b.leftChg && a.rightChg == b.rightChg && a.boxChg == b.boxChg && a.tone == b.tone;
+}
+
+// The widget without its bars, kept between frames: while the bars glide (about 25 frames after each new
+// reading) only the bars are drawn, onto a copy of this.
+struct WidgetBase {
+    std::unique_ptr<Image> img;
+    std::vector<DevRow> rows;
+    bool names = false, anyKnown = false;
+    ThemeMode mode = ThemeMode::Dark;
+    ARGB accent = 0;
+    float scale = 0;
+    bool Matches(const WidgetModel& m, const Look& L, float s, int w, int h) const {
+        if (!img || img->w != w || img->h != h || scale != s || mode != L.mode || accent != L.accent) return false;
+        if (names != m.showNames || anyKnown != m.anyKnown || rows.size() != m.rows.size()) return false;
+        for (size_t i = 0; i < rows.size(); i++)
+            if (!SameRow(rows[i], m.rows[i])) return false;
+        return true;
+    }
+} g_widgetBase;
+
+}  // namespace
+
+void PaintWidget(Image& img, const WidgetModel& m, const Look& L, float s) {
+    WidgetBase& b = g_widgetBase;
+    if (!b.Matches(m, L, s, img.w, img.h)) {
+        b.img.reset(new Image(img.w, img.h));
+        WidgetLayer(*b.img, m, L, s, true, false);
+        b.rows = m.rows;
+        b.names = m.showNames;
+        b.anyKnown = m.anyKnown;
+        b.mode = L.mode;
+        b.accent = L.accent;
+        b.scale = s;
+    }
+    for (int y = 0; y < img.h; y++) memcpy((uint8_t*)img.px + (size_t)y * img.stride, (uint8_t*)b.img->px + (size_t)y * b.img->stride, (size_t)img.w * 4);
+    WidgetLayer(img, m, L, s, false, true);
 }
 
 // ================================================================== Settings page

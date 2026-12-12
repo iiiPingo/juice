@@ -7,6 +7,8 @@
 #include <cwctype>
 #include <map>
 #include <memory>
+#include <thread>
+#include <vector>
 
 using namespace gfx;
 
@@ -219,27 +221,41 @@ uint32_t Hash(uint32_t x) {
 }
 }  // namespace
 
-void PaintCanvas(Image& img, const Look& L) {
+namespace {
+struct GlowSpec {
+    float cx, cy, rx, ry;
+    int a;
+    ARGB c;
+};
+
+// Rows y0..y1 of the page picture. Pixel for pixel the same sums as always; only work that can't change a
+// pixel is skipped (a glow is looked at only across the span of the row it can reach) and the grain's
+// specks come from a table instead of a hash per pixel. Opening Settings, resizing it and every theme or
+// accent change build this picture, and a full-size page at 150% took tens of milliseconds before.
+void CanvasRows(Image& img, const Look& L, const GlowSpec* glows, const int* grainTab, int y0, int y1) {
     const int w = img.w, h = img.h;
-    const float big = (float)std::max(w, h);
-    struct GlowSpec {
-        float cx, cy, rx, ry;
-        int a;
-        ARGB c;
-    } glows[2] = {
-        { w * 0.86f, -h * 0.10f, big * 0.62f, big * 0.46f, L.glowA, L.accent },
-        { w * 0.04f, h * 1.06f, big * 0.52f, big * 0.38f, L.glowB, L.partner },
-    };
-    for (int y = 0; y < h; y++) {
+    for (int y = y0; y < y1; y++) {
         float t = h > 1 ? (y + 0.5f) / h : 0;
         float r = (float)R(L.canvasTop) + (R(L.canvasBottom) - R(L.canvasTop)) * t;
         float gg = (float)G(L.canvasTop) + (G(L.canvasBottom) - G(L.canvasTop)) * t;
         float b = (float)B(L.canvasTop) + (B(L.canvasBottom) - B(L.canvasTop)) * t;
+        int xa[2] = { 0, 0 }, xb[2] = { 0, 0 };   // the columns each glow can touch on this row
+        for (int i = 0; i < 2; i++) {
+            const GlowSpec& s = glows[i];
+            if (s.a <= 0) continue;
+            float dy = (y + 0.5f - s.cy) / s.ry;
+            if (dy * dy >= 1) continue;
+            float half = s.rx * std::sqrt(1 - dy * dy);
+            xa[i] = std::max(0, (int)std::floor(s.cx - half - 0.5f) - 1);
+            xb[i] = std::min(w, (int)std::ceil(s.cx + half - 0.5f) + 2);
+        }
+        const int* grainRow = grainTab ? grainTab + (y % 96) * 96 : nullptr;
         uint32_t* row = (uint32_t*)((uint8_t*)img.px + (size_t)y * img.stride);
         for (int x = 0; x < w; x++) {
             float pr = r, pg = gg, pb = b;
-            for (auto& s : glows) {
-                if (s.a <= 0) continue;
+            for (int i = 0; i < 2; i++) {
+                if (x < xa[i] || x >= xb[i]) continue;
+                const GlowSpec& s = glows[i];
                 float dx = (x + 0.5f - s.cx) / s.rx, dy = (y + 0.5f - s.cy) / s.ry;
                 float d = std::sqrt(dx * dx + dy * dy);
                 if (d >= 1) continue;
@@ -248,9 +264,9 @@ void PaintCanvas(Image& img, const Look& L) {
                 pg += (G(s.c) - pg) * a;
                 pb += (B(s.c) - pb) * a;
             }
-            if (L.grain > 0) {
+            if (grainRow) {
                 // the same specks every time (keyed on the pixel), so nothing shimmers while redrawing
-                int v = (int)(Hash((uint32_t)(x % 96) * 7919u + (uint32_t)(y % 96) * 104729u + 1407u) % (uint32_t)(2 * L.grain + 1)) - L.grain;
+                int v = grainRow[x % 96];
                 float a = std::abs(v) / 255.f, target = v >= 0 ? 255.f : 0.f;
                 pr += (target - pr) * a;
                 pg += (target - pg) * a;
@@ -260,6 +276,47 @@ void PaintCanvas(Image& img, const Look& L) {
             row[x] = 0xFF000000u | (q(pr) << 16) | (q(pg) << 8) | q(pb);
         }
     }
+}
+}  // namespace
+
+void PaintCanvas(Image& img, const Look& L) {
+    const int w = img.w, h = img.h;
+    const float big = (float)std::max(w, h);
+    GlowSpec glows[2] = {
+        { w * 0.86f, -h * 0.10f, big * 0.62f, big * 0.46f, L.glowA, L.accent },
+        { w * 0.04f, h * 1.06f, big * 0.52f, big * 0.38f, L.glowB, L.partner },
+    };
+    std::vector<int> grain;
+    if (L.grain > 0) {
+        grain.resize(96 * 96);
+        for (int y = 0; y < 96; y++)
+            for (int x = 0; x < 96; x++)
+                grain[y * 96 + x] = (int)(Hash((uint32_t)x * 7919u + (uint32_t)y * 104729u + 1407u) % (uint32_t)(2 * L.grain + 1)) - L.grain;
+    }
+    const int* gt = grain.empty() ? nullptr : grain.data();
+    // A big picture is split across a few threads (each row is independent).
+    int parts = 1;
+    if ((long long)w * h >= 250000) parts = (int)std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+    if (parts <= 1) {
+        CanvasRows(img, L, glows, gt, 0, h);
+        return;
+    }
+    std::vector<std::thread> pool;
+    int step = (h + parts - 1) / parts;
+    try {
+        for (int i = 1; i < parts; i++) {
+            int a = i * step, b = std::min(h, a + step);
+            if (a < b) pool.emplace_back(CanvasRows, std::ref(img), std::cref(L), glows, gt, a, b);
+        }
+    } catch (...) {
+        // no thread: the rows it would have drawn are drawn here instead
+        for (auto& t : pool) t.join();
+        CanvasRows(img, L, glows, gt, step, h);
+        CanvasRows(img, L, glows, gt, 0, std::min(h, step));
+        return;
+    }
+    CanvasRows(img, L, glows, gt, 0, std::min(h, step));
+    for (auto& t : pool) t.join();
 }
 
 Image& CachedCanvas(int w, int h, const Look& L) {
