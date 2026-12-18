@@ -75,16 +75,26 @@ void GlyphShapes(Kind kind, const Box& b, Paint& body, Paint& holes) {
         }
         case Kind::Headphones:
         case Kind::Headset: {
+            // Studio headphones: a thick band that stops short of the cups, and angled cups with a peg on top
+            // (so the shape reads from far away, even at tray size).
             bool mic = kind == Kind::Headset;
-            float bandW = 0.09f;
-            float r = 0.38f, cy = 0.05f + bandW / 2 + r;
-            body.Arc({ b.X(0.5f - r), b.Y(cy - r), b.L(r * 2), b.L(r * 2) }, 180, 180, kWhite, b.L(bandW), false);
-            float cupBottom = mic ? 0.80f : 0.93f;
-            AddRound(p, b, 0.04f, cy - 0.03f, 0.27f, cupBottom, 0.10f);
-            AddRound(p, b, 0.73f, cy - 0.03f, 0.96f, cupBottom, 0.10f);
+            float yb = mic ? 0.80f : 0.94f;
+            body.Arc({ b.X(0.12f), b.Y(0.05f), b.L(0.76f), b.L(0.76f) }, 180, 180, kWhite, b.L(0.105f), false);
+            for (int side = 0; side < 2; side++) {
+                auto X = [&](float u) { return b.X(side ? 1.f - u : u); };
+                Path cup;
+                cup.Start();
+                cup.Line(X(0.13f), b.Y(0.62f), X(0.34f), b.Y(0.52f));
+                cup.Line(X(0.34f), b.Y(0.52f), X(0.34f), b.Y(yb - 0.05f));
+                cup.Line(X(0.34f), b.Y(yb - 0.05f), X(0.25f), b.Y(yb));
+                cup.Line(X(0.25f), b.Y(yb), X(0.15f), b.Y(yb - 0.08f));
+                cup.Close();
+                body.FillPath(cup, kWhite);
+                body.StrokePath(cup, kWhite, b.L(0.05f), true);   // rounds every corner
+            }
             if (mic) {
-                body.Bezier(b.X(0.15f), b.Y(0.80f), b.X(0.16f), b.Y(0.95f), b.X(0.30f), b.Y(0.95f), b.X(0.46f), b.Y(0.93f), kWhite, b.L(0.07f), true);
-                AddEllipse(p, b, 0.50f, 0.93f, 0.06f, 0.05f);
+                body.Bezier(b.X(0.22f), b.Y(0.80f), b.X(0.24f), b.Y(0.96f), b.X(0.34f), b.Y(0.96f), b.X(0.46f), b.Y(0.95f), kWhite, b.L(0.06f), true);
+                AddRound(p, b, 0.44f, 0.89f, 0.60f, 1.0f, 0.04f);
             }
             break;
         }

@@ -9,7 +9,7 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /utf-8 /permissive- /DNOMINMAX /D_CRT_SE
 if errorlevel 1 exit /b 1
 out\status_test.exe
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /utf-8 /permissive- /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I..\src /Foout\ look_test.cpp ..\src\gfx.cpp ..\src\look.cpp ..\src\glyphs.cpp ..\src\view.cpp /Feout\look_test.exe /link /SUBSYSTEM:CONSOLE gdiplus.lib user32.lib
+cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /utf-8 /permissive- /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /I..\src /Foout\ look_test.cpp ..\src\gfx.cpp ..\src\look.cpp ..\src\glyphs.cpp ..\src\ui.cpp ..\src\view.cpp /Feout\look_test.exe /link /SUBSYSTEM:CONSOLE gdiplus.lib user32.lib gdi32.lib
 if errorlevel 1 exit /b 1
 out\look_test.exe
 exit /b %errorlevel%

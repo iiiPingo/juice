@@ -73,6 +73,9 @@ St GDIPAPI GdipTranslateWorldTransform(H g, REAL dx, REAL dy, int order);
 St GDIPAPI GdipSetClipRect(H g, REAL x, REAL y, REAL w, REAL h, int combine);
 St GDIPAPI GdipSetClipPath(H g, H path, int combine);
 St GDIPAPI GdipResetClip(H g);
+St GDIPAPI GdipSaveGraphics(H g, unsigned* state);
+St GDIPAPI GdipRestoreGraphics(H g, unsigned state);
+St GDIPAPI GdipScaleWorldTransform(H g, REAL sx, REAL sy, int order);
 St GDIPAPI GdipNewPrivateFontCollection(H* coll);
 St GDIPAPI GdipPrivateAddMemoryFont(H coll, const void* mem, int len);
 St GDIPAPI GdipPrivateAddFontFile(H coll, const char16_t* file);
@@ -633,14 +636,51 @@ void Paint::Translate(float dx, float dy) {
     ty_ += dy;
 }
 
+void Paint::Save() {
+    unsigned st = 0;
+    GdipSaveGraphics(h, &st);
+    stack_.push_back({ st, tx_, ty_ });
+}
+
+void Paint::Restore() {
+    if (stack_.empty()) return;
+    State st = stack_.back();
+    stack_.pop_back();
+    GdipRestoreGraphics(h, st.id);
+    tx_ = st.tx;
+    ty_ = st.ty;
+}
+
+// Grows or shrinks everything drawn until Restore() about a point (the press that compresses a control).
+void Paint::ScaleAbout(float cx, float cy, float k) {
+    Save();
+    GdipTranslateWorldTransform(h, cx, cy, 0);   // prepend: the point (cx, cy) in the current coordinates stays put
+    GdipScaleWorldTransform(h, k, k, 0);
+    GdipTranslateWorldTransform(h, -cx, -cy, 0);
+}
+
+void Paint::Limit(const RectF& dev) {
+    float x0 = std::max(0.f, dev.x), y0 = std::max(0.f, dev.y), x1 = std::min(vw_, dev.R()), y1 = std::min(vh_, dev.B());
+    vx_ = x0, vy_ = y0, vw_ = std::max(x0, x1), vh_ = std::max(y0, y1);
+    limited_ = true;
+    GdipSetClipRect(h, vx_, vy_, vw_ - vx_, vh_ - vy_, 0);
+}
+
 void Paint::ClipRound(const RectF& r, float rad) {
     Path p;
     p.Round(r, rad);
-    GdipSetClipPath(h, p.h, 0);
+    GdipSetClipPath(h, p.h, 1);   // intersect: the Limit box stays in force
 }
 
-void Paint::ClipRect(const RectF& r) { GdipSetClipRect(h, r.x, r.y, r.w, r.h, 0); }
-void Paint::NoClip() { GdipResetClip(h); }
+void Paint::ClipRect(const RectF& r) { GdipSetClipRect(h, r.x, r.y, r.w, r.h, 1); }
+void Paint::NoClip() {
+    GdipResetClip(h);
+    if (limited_) {   // back to the Limit box (set at the identity transform, so undo and redo any Translate)
+        GdipTranslateWorldTransform(h, -tx_, -ty_, 1);
+        GdipSetClipRect(h, vx_, vy_, vw_ - vx_, vh_ - vy_, 0);
+        GdipTranslateWorldTransform(h, tx_, ty_, 1);
+    }
+}
 
 std::wstring Fit(const std::wstring& s, Font& f, float maxW) {
     if (maxW <= 0 || Measure(s, f).w <= maxW + 0.5f) return s;

@@ -129,6 +129,13 @@ public:
     void Image_(Image& img, const RectF& r);
     void Copy(Image& img, float x, float y);   // 1:1, pixel for pixel (rounded to whole pixels)
     void Translate(float dx, float dy);
+    // Only the part of the picture inside `dev` (device pixels, before any Translate) can change: GDI+ is clipped to it
+    // and everything that falls wholly outside is never built. Call it first, before Translate.
+    void Limit(const RectF& dev);
+    void Save();                                    // keeps the clip and transform until Restore()
+    void Restore();
+    void ScaleAbout(float cx, float cy, float k);   // a Save() that also scales about a point
+    void ClipRoundKeep(const RectF& r, float rad) { ClipRound(r, rad); }
     void ClipRound(const RectF& r, float rad);
     void ClipRect(const RectF& r);
     void NoClip();
@@ -140,9 +147,15 @@ private:
     // and building GDI+ paths, brushes and text for the cards scrolled out of sight was wasted work every frame.
     bool Off(const RectF& r, float margin) const {
         float x = r.x + tx_, y = r.y + ty_;
-        return x - margin >= vw_ || y - margin >= vh_ || x + r.w + margin <= 0 || y + r.h + margin <= 0;
+        return x - margin >= vw_ || y - margin >= vh_ || x + r.w + margin <= vx_ || y + r.h + margin <= vy_;
     }
-    float tx_ = 0, ty_ = 0, vw_ = 0, vh_ = 0;
+    float tx_ = 0, ty_ = 0, vx_ = 0, vy_ = 0, vw_ = 0, vh_ = 0;
+    bool limited_ = false;
+    struct State {
+        unsigned id;
+        float tx, ty;
+    };
+    std::vector<State> stack_;
 };
 
 // Text size on one line (maxW <= 0) or wrapped to maxW.

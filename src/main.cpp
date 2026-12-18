@@ -1,5 +1,6 @@
 // Juice: tray icons with the battery % of each device, a desktop widget, low-battery alerts.
 #include "common.h"
+#include "gesture.h"
 
 #include <dbt.h>
 #include <dwmapi.h>
@@ -19,9 +20,21 @@ namespace {
 // ---- constants ----------------------------------------------------------------------------------
 
 const wchar_t kAppName[] = L"Juice";
+#ifdef JUICE_DEV   // test builds run beside the real Juice: own mutex and message window, never the Run key
+const wchar_t kMsgClass[] = L"JuiceMsgWindowDev";
+#else
 const wchar_t kMsgClass[] = L"JuiceMsgWindow";
+#endif
+#ifdef JUICE_DEV
+const wchar_t kWidgetClass[] = L"JuiceWidgetDev";
+#else
 const wchar_t kWidgetClass[] = L"JuiceWidget";
+#endif
+#ifdef JUICE_DEV
+const wchar_t kMutexName[] = L"Local\\JuiceBatteryTray-Anas-Dev";
+#else
 const wchar_t kMutexName[] = L"Local\\JuiceBatteryTray-Anas";
+#endif
 const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t kApprovedKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
@@ -36,8 +49,9 @@ enum : UINT_PTR {
     TIMER_DEVCHANGE = 2,
     TIMER_RESUME = 3,
     TIMER_PROMOTE = 4,
-    TIMER_SAVEPOS = 5,
+    TIMER_SAVEPOS = 5,   // (unused now)
     TIMER_EASE = 6,          // the widget's bars glide to a new level (Smooth on)
+    TIMER_WFX = 7,           // the widget's hover and press fade (runs only while it moves)
 };
 enum : UINT {
     IDM_OPEN = 100,
@@ -64,19 +78,21 @@ struct Settings {
     bool autostart = true;
     int iconStyle = 0;  // 0 = device symbol + ring, 1 = number
     bool showNames = false;  // device names in the widget
-    ThemeMode theme = ThemeMode::Dark;  // Theme=dark | oled | light
-    gfx::ARGB accent = kJuiceGreen;     // Accent=#RRGGBB (Minibar's Apply to all writes it too)
-    int zoom = 100;                     // Zoom=80..150: the widget and the Settings window
+    ThemeMode theme = ThemeMode::Oled;  // Theme=dark | oled (Minibar's light falls back to dark)
+    gfx::ARGB accent = kDefaultAccent;  // Accent=#RRGGBB (Minibar's Apply to all writes it too)
+    int zoom = 100;                     // Zoom=80..200: the widget and the Settings window
     bool smooth = true;                 // Smooth=1: bars and switches glide
+    bool reduced = false;               // ReducedEffects=1: no corner light, halos or glows
+    int widgetStyle = 0;                // WidgetStyle=0 pill, 1 compact, 2 full
     void LoadLook() {
         // Only these two come from Minibar's "Apply to all apps"; the rest of the file stays as Juice holds it.
         wchar_t th[16] = {};
-        GetPrivateProfileStringW(kAppName, L"Theme", L"dark", th, 16, IniPath().c_str());
+        GetPrivateProfileStringW(kAppName, L"Theme", L"oled", th, 16, IniPath().c_str());
         theme = ParseTheme(th);
         wchar_t ac[32] = {};
         GetPrivateProfileStringW(kAppName, L"Accent", L"", ac, 32, IniPath().c_str());
-        accent = kJuiceGreen;
-        ParseAccent(ac, accent);   // empty or junk: Juice green
+        accent = kDefaultAccent;
+        ParseAccent(ac, accent);   // empty or junk: the kit's gold
     }
     void Load() {
         // Hand-edited or damaged values fall back to the default instead of changing behaviour.
@@ -98,7 +114,11 @@ struct Settings {
         wchar_t zm[16] = {};
         GetPrivateProfileStringW(kAppName, L"Zoom", L"100", zm, 16, IniPath().c_str());
         zoom = ParseZoom(zm);
-        smooth = GetInt(L"Smooth", 1) != 0;
+        BOOL anim = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0);   // Windows animations off: start calm
+        smooth = GetInt(L"Smooth", anim ? 1 : 0) != 0;
+        reduced = GetInt(L"ReducedEffects", 0) != 0;
+        widgetStyle = std::max(0, std::min(2, GetInt(L"WidgetStyle", 0)));
     }
 } g_set;
 
@@ -225,15 +245,75 @@ int KindOrder(Kind k) {
     }
 }
 
-std::vector<Entry*> Ordered() {
-    std::vector<Entry*> v;
-    for (auto& [k, e] : g_devs)
-        if (!IsHidden(k)) v.push_back(&e);
-    std::sort(v.begin(), v.end(), [](Entry* a, Entry* b) {
-        if (KindOrder(a->r.kind) != KindOrder(b->r.kind)) return KindOrder(a->r.kind) < KindOrder(b->r.kind);
-        return DisplayName(*a) < DisplayName(*b);
+// Every device Juice knows, including hidden ones that are switched off right now, in the order Anas arranged
+// (Devices page). Devices without a saved place come after, by kind and name.
+struct KnownDevice {
+    std::wstring key, label;
+    Kind kind = Kind::Other;
+    bool hidden = false, present = false;
+};
+
+std::vector<std::wstring> g_order;   // [Order] in settings.ini: key=position
+
+int OrderRank(const std::wstring& key) {
+    auto it = std::find(g_order.begin(), g_order.end(), key);
+    return it == g_order.end() ? INT_MAX : (int)(it - g_order.begin());
+}
+
+std::vector<KnownDevice> KnownDevices() {
+    std::vector<KnownDevice> v;
+    for (auto& [k, e] : g_devs) v.push_back({ k, DisplayName(e), e.r.kind, IsHidden(k), true });
+    for (auto& [k, label] : g_hidden)
+        if (!g_devs.count(k)) {
+            auto n = g_names.find(k);
+            v.push_back({ k, n != g_names.end() ? n->second : label, Kind::Other, true, false });
+        }
+    std::sort(v.begin(), v.end(), [](const KnownDevice& a, const KnownDevice& b) {
+        int ra = OrderRank(a.key), rb = OrderRank(b.key);
+        if (ra != rb) return ra < rb;
+        if (KindOrder(a.kind) != KindOrder(b.kind)) return KindOrder(a.kind) < KindOrder(b.kind);
+        return a.label < b.label;
     });
     return v;
+}
+
+std::vector<Entry*> Ordered() {
+    std::vector<Entry*> v;
+    for (const KnownDevice& k : KnownDevices())
+        if (k.present && !k.hidden) v.push_back(&g_devs[k.key]);
+    return v;
+}
+
+void LoadOrder() {
+    auto sec = LoadSection(L"Order");
+    std::vector<std::pair<int, std::wstring>> v;
+    for (auto& [k, val] : sec) v.push_back({ _wtoi(val.c_str()), k });
+    std::sort(v.begin(), v.end());
+    g_order.clear();
+    for (auto& p : v) g_order.push_back(p.second);
+}
+
+void SaveOrder() {
+    WritePrivateProfileStringW(L"Order", nullptr, nullptr, IniPath().c_str());   // the whole section goes
+    for (size_t i = 0; i < g_order.size(); i++) {
+        std::wstring n = std::to_wstring(i);
+        SaveEntry(L"Order", g_order[i], &n);
+    }
+}
+
+// Puts `key` at `to` (0-based) in the full list and keeps places of devices that are away right now.
+void MoveDevice(const std::wstring& key, int to) {
+    std::vector<std::wstring> keys;
+    for (const KnownDevice& k : KnownDevices()) keys.push_back(k.key);
+    auto it = std::find(keys.begin(), keys.end(), key);
+    if (it == keys.end()) return;
+    keys.erase(it);
+    to = std::max(0, std::min((int)keys.size(), to));
+    keys.insert(keys.begin() + to, key);
+    for (auto& k : g_order)
+        if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+    g_order = keys;
+    SaveOrder();
 }
 
 bool LightTaskbar() {
@@ -561,6 +641,10 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
 
 Canvas32 g_wcv;
 std::map<std::wstring, float> g_shown;   // the level each bar shows while it glides (Smooth on)
+Gesture g_gest;
+POINT g_dragFrom{};                      // the widget's top-left when the press began
+bool g_wTrack = false, g_wOver = false;
+WidgetFx g_wfx;                          // what the mouse is doing to the widget now (animated)
 
 float ScaleFor(HWND w) {
     int dpi = w ? (int)GetDpiForWindow(w) : 96;
@@ -605,6 +689,7 @@ WidgetModel BuildWidgetModel() {
     WidgetModel m;
     m.showNames = g_set.showNames;
     m.anyKnown = !g_devs.empty();
+    m.style = ParseWidgetStyle(g_set.widgetStyle);
     for (Entry* e : Ordered()) {
         DevRow d = RowFor(*e);
         if (g_set.smooth) {
@@ -642,11 +727,11 @@ void RenderWidget() {
     WidgetSize(m, s, w, h);
     if (!g_wcv.Ensure(w, h)) return;
     memset(g_wcv.bits, 0, (size_t)g_wcv.w * g_wcv.h * 4);
-    PaintWidget(*g_wcv.img, m, g_look, s);
+    PaintWidget(*g_wcv.img, m, g_look, s, g_wfx, !g_set.reduced);
     GdiFlush();
     SIZE sz{ g_wcv.w, g_wcv.h };
     POINT src{ 0, 0 };
-    BLENDFUNCTION bf{ AC_SRC_OVER, 0, 250, AC_SRC_ALPHA };   // a touch see-through, like before
+    BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_widget, nullptr, nullptr, &sz, g_wcv.dc, &src, 0, &bf, ULW_ALPHA);
 }
 
@@ -670,7 +755,87 @@ SIZE WidgetPixelSize() {
     return { w, h };
 }
 
-void PlaceWidget(bool resetPos, bool zorder = false) {
+// ---- where the widget sits: remembered per monitor ----
+// [WidgetPos] <monitor>=x,y holds the spot last used on each screen. WidgetMonitor is the screen it was on.
+// With a screen unplugged the widget goes to the next one's spot; plug it back and it returns.
+struct Mon {
+    std::wstring name;
+    RECT work{}, full{};
+    bool primary = false;
+};
+
+std::vector<Mon> Monitors() {
+    std::vector<Mon> v;
+    EnumDisplayMonitors(nullptr, nullptr,
+        [](HMONITOR h, HDC, LPRECT, LPARAM lp) -> BOOL {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(h, &mi)) return TRUE;
+            Mon m;
+            m.name = mi.szDevice;
+            if (m.name.rfind(L"\\\\.\\", 0) == 0) m.name.erase(0, 4);
+            m.work = mi.rcWork;
+            m.full = mi.rcMonitor;
+            m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            ((std::vector<Mon>*)lp)->push_back(m);
+            return TRUE;
+        }, (LPARAM)&v);
+    return v;
+}
+
+const Mon* MonitorOf(const std::vector<Mon>& v, const RECT& r) {
+    POINT c{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+    const Mon* best = nullptr;
+    long bestD = LONG_MAX;
+    for (const Mon& m : v) {
+        long dx = c.x < m.full.left ? m.full.left - c.x : c.x > m.full.right ? c.x - m.full.right : 0;
+        long dy = c.y < m.full.top ? m.full.top - c.y : c.y > m.full.bottom ? c.y - m.full.bottom : 0;
+        long d = dx * dx + dy * dy;
+        if (d < bestD) {
+            bestD = d;
+            best = &m;
+        }
+    }
+    return best;
+}
+
+bool LoadMonitorPos(const std::wstring& mon, POINT& p) {
+    wchar_t buf[48] = {};
+    GetPrivateProfileStringW(L"WidgetPos", mon.c_str(), L"", buf, 48, IniPath().c_str());
+    long x, y;
+    if (swscanf(buf, L"%ld,%ld", &x, &y) != 2) return false;
+    p = { x, y };
+    return true;
+}
+
+// Keeps the whole widget inside the work area of its screen.
+void ClampToWork(int& x, int& y, const SIZE& sz, const RECT& work) {
+    x = std::max((int)work.left, std::min(x, (int)work.right - (int)sz.cx));
+    y = std::max((int)work.top, std::min(y, (int)work.bottom - (int)sz.cy));
+}
+
+void SaveWidgetPos() {
+    if (!g_widget) return;
+    RECT r;
+    GetWindowRect(g_widget, &r);
+    auto mons = Monitors();
+    const Mon* m = MonitorOf(mons, r);
+    if (!m) return;
+    std::wstring v = Fmt(L"%ld,%ld", r.left, r.top);
+    WritePrivateProfileStringW(L"WidgetPos", m->name.c_str(), v.c_str(), IniPath().c_str());
+    WritePrivateProfileStringW(kAppName, L"WidgetMonitor", m->name.c_str(), IniPath().c_str());
+    g_set.wx = r.left;
+    g_set.wy = r.top;
+    SetInt(L"WidgetX", r.left);
+    SetInt(L"WidgetY", r.top);
+}
+
+void DefaultSpot(const Mon& m, const SIZE& sz, int dpi, int& x, int& y) {
+    x = m.work.right - sz.cx - Sc(16, dpi);
+    y = m.work.bottom - sz.cy - Sc(16, dpi);
+}
+
+void PlaceWidget(bool atStart, bool zorder = false) {
     if (!g_widget) return;
     int dpi = GetDpiForWindow(g_widget);
     if (!dpi) dpi = 96;
@@ -678,29 +843,59 @@ void PlaceWidget(bool resetPos, bool zorder = false) {
     RECT wr;
     GetWindowRect(g_widget, &wr);
     int x = wr.left, y = wr.top;
-    if (resetPos) {
-        x = g_set.wx;
-        y = g_set.wy;
-        POINT pt{ x + 20, y + 20 };
-        if (x == INT_MIN || !MonitorFromPoint(pt, MONITOR_DEFAULTTONULL)) {
-            RECT work;
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-            x = work.right - sz.cx - Sc(16, dpi);
-            y = work.bottom - sz.cy - Sc(16, dpi);
+    auto mons = Monitors();
+    if (atStart && !mons.empty()) {
+        // the screen it was last on, if it is still there; else the primary's remembered spot; else bottom right
+        wchar_t last[48] = {};
+        GetPrivateProfileStringW(kAppName, L"WidgetMonitor", L"", last, 48, IniPath().c_str());
+        const Mon* use = nullptr;
+        for (const Mon& m : mons)
+            if (m.name == last) use = &m;
+        if (!use)
+            for (const Mon& m : mons)
+                if (m.primary) use = &m;
+        if (!use) use = &mons[0];
+        POINT p;
+        if (!LoadMonitorPos(use->name, p) && use->name == last && g_set.wx != INT_MIN) p = { g_set.wx, g_set.wy };
+        else if (!LoadMonitorPos(use->name, p)) {
+            DefaultSpot(*use, sz, dpi, x, y);
+            p = { x, y };
         }
-    }
-    // Growing (more devices) must not push the widget off the bottom of its screen.
-    {
-        POINT pt{ x + 20, y + 20 };
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{ sizeof(mi) };
-        if (mon && GetMonitorInfoW(mon, &mi) && y + sz.cy > mi.rcWork.bottom)
-            y = std::max((int)mi.rcWork.top, (int)mi.rcWork.bottom - (int)sz.cy);
+        x = p.x;
+        y = p.y;
+        RECT probe{ x, y, x + sz.cx, y + sz.cy };
+        const Mon* at = MonitorOf(mons, probe);
+        if (at) ClampToWork(x, y, sz, at->work);
+    } else if (!mons.empty()) {
+        // growing (more devices) or a screen change must not push the widget off its screen
+        RECT probe{ x, y, x + sz.cx, y + sz.cy };
+        if (const Mon* at = MonitorOf(mons, probe)) ClampToWork(x, y, sz, at->work);
     }
     // Only touch the z-order when asked: re-asserting HWND_NOTOPMOST on every refresh would pull
     // the widget above the window Anas is working in.
     UINT flags = SWP_NOACTIVATE | SWP_NOSIZE | (zorder ? 0 : SWP_NOZORDER);
     SetWindowPos(g_widget, g_set.onTop ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, 0, 0, flags);
+    RenderWidget();
+}
+
+void ResetWidgetPos() {
+    if (!g_widget) return;
+    WritePrivateProfileStringW(L"WidgetPos", nullptr, nullptr, IniPath().c_str());
+    WritePrivateProfileStringW(kAppName, L"WidgetX", nullptr, IniPath().c_str());
+    WritePrivateProfileStringW(kAppName, L"WidgetY", nullptr, IniPath().c_str());
+    WritePrivateProfileStringW(kAppName, L"WidgetMonitor", nullptr, IniPath().c_str());
+    g_set.wx = g_set.wy = INT_MIN;
+    int dpi = GetDpiForWindow(g_widget);
+    if (!dpi) dpi = 96;
+    SIZE sz = WidgetPixelSize();
+    RECT wr;
+    GetWindowRect(g_widget, &wr);
+    auto mons = Monitors();
+    const Mon* m = MonitorOf(mons, wr);
+    if (!m) return;
+    int x, y;
+    DefaultSpot(*m, sz, dpi, x, y);
+    SetWindowPos(g_widget, nullptr, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
     RenderWidget();
 }
 
@@ -724,7 +919,7 @@ void ThemeMenus() {
     using Flush = void(WINAPI*)();
     auto set = (SetMode)GetProcAddress(ux, MAKEINTRESOURCEA(135));
     auto flush = (Flush)GetProcAddress(ux, MAKEINTRESOURCEA(136));
-    if (set) set(g_look.light ? 3 /* ForceLight */ : 2 /* ForceDark */);
+    if (set) set(2 /* ForceDark */);
     if (flush) flush();
 }
 
@@ -734,24 +929,6 @@ void LookChanged() {
     ThemeMenus();
     if (g_widget) PlaceWidget(false);
     PanelRetheme();
-}
-
-// Every device Juice knows, including hidden ones that are switched off right now.
-struct KnownDevice {
-    std::wstring key, label;
-    bool hidden, present;
-};
-
-std::vector<KnownDevice> KnownDevices() {
-    std::vector<KnownDevice> v;
-    for (auto& [k, e] : g_devs) v.push_back({ k, DisplayName(e), IsHidden(k), true });
-    for (auto& [k, label] : g_hidden)
-        if (!g_devs.count(k)) {
-            auto n = g_names.find(k);
-            v.push_back({ k, n != g_names.end() ? n->second : label, true, false });
-        }
-    std::sort(v.begin(), v.end(), [](const KnownDevice& a, const KnownDevice& b) { return a.label < b.label; });
-    return v;
 }
 
 std::wstring MenuText(std::wstring s) {
@@ -966,22 +1143,127 @@ void WriteDiagnostics(const std::wstring& text) {
 
 // ---- window procedures ------------------------------------------------------------------------------
 
+// The widget's own menu: small, in the kit's style (Settings, Refresh, Hide widget, Exit).
+void ShowWidgetMenu() {
+    auto item = [](const wchar_t* text, int id, bool bold = false) {
+        MenuItem m;
+        m.text = text;
+        m.id = id;
+        m.bold = bold;
+        return m;
+    };
+    std::vector<MenuItem> items;
+    items.push_back(item(L"Settings", IDM_OPEN, true));
+    items.push_back(item(L"Refresh now", IDM_REFRESH));
+    items.push_back(item(L"Hide widget", IDM_WIDGET));
+    MenuItem sep;
+    sep.separator = true;
+    items.push_back(sep);
+    items.push_back(item(L"Exit", IDM_EXIT));
+    int got = RunMenu(g_msgWnd, items);
+    if (got == IDM_OPEN) PanelOpen();
+    else if (got == IDM_REFRESH) RequestPoll();
+    else if (got == IDM_WIDGET) PanelAction(L"widget");
+    else if (got == IDM_EXIT) DestroyWindow(g_msgWnd);
+}
+
+// Hover and press fade toward their targets; the timer runs only while something is still moving.
+void WidgetFxStep(bool over, bool pressed) {
+    float ht = over ? 1.f : 0.f, pt = pressed ? 1.f : 0.f;
+    bool still = false;
+    auto approach = [&](float& v, float t) {
+        if (!g_set.smooth) {
+            v = t;
+            return;
+        }
+        float d = t - v;
+        if (std::fabs(d) < 0.02f) v = t;
+        else {
+            v += d * 0.35f;
+            still = true;
+        }
+    };
+    approach(g_wfx.hover, ht);
+    approach(g_wfx.press, pt);
+    RenderWidget();
+    if (still) SetTimer(g_msgWnd, TIMER_WFX, 16, nullptr);
+    else KillTimer(g_msgWnd, TIMER_WFX);
+}
+
+// Why this is not a caption drag: Windows' own drag loop swallows the click, so nothing could ever open on a
+// plain click. The widget decides itself: a press that stays put is a click, one that moves is a drag.
 LRESULT CALLBACK WidgetProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-        case WM_NCHITTEST: {
-            LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
-            return hit == HTCLIENT ? HTCAPTION : hit;  // drag from anywhere
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, g_gest.dragging ? IDC_SIZEALL : IDC_HAND));
+                return TRUE;
+            }
+            break;
+        case WM_MOUSEMOVE: {
+            if (!g_wTrack) {
+                TRACKMOUSEEVENT t{ sizeof(t), TME_LEAVE, hwnd, 0 };
+                g_wTrack = TrackMouseEvent(&t) != FALSE;
+            }
+            POINT p;
+            GetCursorPos(&p);
+            if (g_gest.down) {
+                if (g_gest.Move(p.x, p.y)) {
+                    SetWindowPos(hwnd, nullptr, g_dragFrom.x + (p.x - g_gest.sx), g_dragFrom.y + (p.y - g_gest.sy), 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    if (g_wfx.press > 0) WidgetFxStep(true, false);
+                }
+            } else if (!g_wOver) {
+                g_wOver = true;
+                WidgetFxStep(true, false);
+            }
+            return 0;
         }
-        case WM_NCRBUTTONUP:
+        case WM_MOUSELEAVE:
+            g_wTrack = false;
+            if (!g_gest.down) {
+                g_wOver = false;
+                WidgetFxStep(false, false);
+            }
+            return 0;
+        case WM_LBUTTONDOWN: {
+            POINT p;
+            GetCursorPos(&p);
+            RECT r;
+            GetWindowRect(hwnd, &r);
+            g_dragFrom = { r.left, r.top };
+            UINT dpi = GetDpiForWindow(hwnd);
+            g_gest.Press(p.x, p.y, GetSystemMetricsForDpi(SM_CXDRAG, dpi ? dpi : 96));
+            SetCapture(hwnd);
+            g_wOver = true;
+            WidgetFxStep(true, true);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            auto end = g_gest.Release();
+            if (GetCapture() == hwnd) ReleaseCapture();
+            POINT p;
+            GetCursorPos(&p);
+            RECT r;
+            GetWindowRect(hwnd, &r);
+            g_wOver = PtInRect(&r, p) != FALSE;
+            WidgetFxStep(g_wOver, false);
+            if (end == Gesture::End::Click) PanelOpen();
+            else if (end == Gesture::End::Drag) {
+                PlaceWidget(false);   // inside its screen's work area
+                SaveWidgetPos();
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            g_gest.Cancel();
+            return 0;
+        case WM_RBUTTONUP:
+            ShowWidgetMenu();
+            return 0;
         case WM_CONTEXTMENU:
-            ShowMenu(g_msgWnd);
-            return 0;
-        case WM_NCLBUTTONDBLCLK:
-            RequestPoll();
-            return 0;
-        case WM_EXITSIZEMOVE:
-            SetTimer(g_msgWnd, TIMER_SAVEPOS, 300, nullptr);
-            return 0;
+            return 0;   // the menu already showed on the button release
         case WM_DPICHANGED: {
             // Dragged onto a screen with other scaling: redraw at its scale right away (no stretched frame).
             RECT* r = (RECT*)lp;
@@ -989,10 +1271,6 @@ LRESULT CALLBACK WidgetProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RenderWidget();
             return 0;
         }
-        case WM_NCLBUTTONDOWN:
-        case WM_NCRBUTTONDOWN:
-            // Juice never takes focus from the widget, so Windows has nothing to draw an outline around.
-            break;
         case WM_CLOSE:
             g_set.widget = false;
             SetInt(L"Widget", 0);
@@ -1090,16 +1368,8 @@ LRESULT CALLBACK MsgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_PROMOTE) {
                 KillTimer(hwnd, wp);
                 PromoteIcons();
-            } else if (wp == TIMER_SAVEPOS) {
-                KillTimer(hwnd, wp);
-                if (g_widget) {
-                    RECT r;
-                    GetWindowRect(g_widget, &r);
-                    g_set.wx = r.left;
-                    g_set.wy = r.top;
-                    SetInt(L"WidgetX", r.left);
-                    SetInt(L"WidgetY", r.top);
-                }
+            } else if (wp == TIMER_WFX) {
+                WidgetFxStep(g_wOver, g_gest.down);
             }
             return 0;
         case WM_DEVICECHANGE:
@@ -1164,29 +1434,31 @@ PanelModel BuildPanelModel() {
             m.devices.push_back(d);
         }
     }
-    // Shown devices in the widget's order first, then hidden ones.
-    std::stable_sort(m.devices.begin(), m.devices.end(), [](const DevRow& a, const DevRow& b) {
-        if (a.hidden != b.hidden) return !a.hidden;
-        if (KindOrder(a.kind) != KindOrder(b.kind)) return KindOrder(a.kind) < KindOrder(b.kind);
-        return a.name < b.name;
-    });
     m.widget = g_widget && IsWindowVisible(g_widget);
     m.onTop = g_set.onTop;
     m.names = g_set.showNames;
     m.smooth = g_set.smooth;
+    m.reduced = g_set.reduced;
     m.autostart = AutostartActive();
     m.theme = g_set.theme;
     m.accent = g_set.accent;
     m.zoom = g_set.zoom;
     m.iconStyle = g_set.iconStyle;
     m.alertAt = g_set.alertAt;
-    m.version = L"1.6.2";
+    m.widgetStyle = ParseWidgetStyle(g_set.widgetStyle);
+    m.version = L"1.7.0";
     return m;
 }
 
 const Look& AppLook() { return g_look; }
 int AppZoom() { return g_set.zoom; }
 bool AppSmooth() { return g_set.smooth; }
+bool AppReduced() { return g_set.reduced; }
+
+// The colour dialog shows an accent live without saving it; OK saves it, Cancel puts the old one back.
+void AppPreviewAccent(gfx::ARGB accent) {
+    g_look = MakeLook(g_set.theme, accent);
+}
 
 std::wstring PanelCurrentName(const std::wstring& key) {
     auto it = g_devs.find(key);
@@ -1233,22 +1505,81 @@ void PanelAction(const std::wstring& tag) {
         g_set.autostart = on;
         SetInt(L"Autostart", on);
         SetAutostart(on);
-    } else if (int t = arg(L"theme:"); t >= 0 && t <= 2) {
+    } else if (tag == L"reduced") {
+        g_set.reduced = !g_set.reduced;
+        SetInt(L"ReducedEffects", g_set.reduced);
+        RenderWidget();
+    } else if (int ws = arg(L"wstyle:"); ws >= 0 && ws <= 2) {
+        g_set.widgetStyle = ws;
+        SetInt(L"WidgetStyle", ws);
+        PlaceWidget(false);
+    } else if (tag == L"resetpos") {
+        ResetWidgetPos();
+    } else if (tag == L"resetorder") {
+        g_order.clear();
+        SaveOrder();
+        DevicesChanged();
+        return;
+    } else if (std::wstring k = keyOf(L"moveup:"); !k.empty()) {
+        int i = 0;
+        for (const KnownDevice& d : KnownDevices()) {
+            if (d.key == k) break;
+            i++;
+        }
+        MoveDevice(k, i - 1);
+        DevicesChanged();
+        return;
+    } else if (std::wstring k = keyOf(L"movedown:"); !k.empty()) {
+        int i = 0;
+        for (const KnownDevice& d : KnownDevices()) {
+            if (d.key == k) break;
+            i++;
+        }
+        MoveDevice(k, i + 1);
+        DevicesChanged();
+        return;
+    } else if (std::wstring k = keyOf(L"moveto:"); !k.empty()) {
+        size_t c = k.rfind(L':');
+        if (c != std::wstring::npos) MoveDevice(k.substr(0, c), _wtoi(k.c_str() + c + 1));
+        DevicesChanged();
+        return;
+    } else if (std::wstring k = keyOf(L"vis:"); !k.empty()) {
+        SetHidden(k, !IsHidden(k), PanelCurrentName(k));
+        DevicesChanged();
+        return;
+    } else if (int t = arg(L"theme:"); t == 0 || t == 1) {
         if ((ThemeMode)t == g_set.theme) return;
         g_set.theme = (ThemeMode)t;
         SaveTheme();
         LookChanged();
         return;
-    } else if (int a = arg(L"accent:"); a >= 0 && a < (int)AccentPresets().size()) {
-        g_set.accent = AccentPresets()[a].color;
+    } else if (tag == L"accentreset") {
+        if (g_set.accent == kDefaultAccent) return;
+        g_set.accent = kDefaultAccent;
+        SaveAccent();
+        LookChanged();
+        return;
+    } else if (int a = arg(L"accent:"); a >= 0 && a < (int)AccentSwatches().size()) {
+        g_set.accent = AccentSwatches()[a];
         SaveAccent();
         LookChanged();
         return;
     } else if (tag.compare(0, 10, L"accenthex:") == 0) {   // the custom colour picker's OK
         gfx::ARGB c;
-        if (!ParseAccent(tag.substr(10), c) || c == g_set.accent) return;
+        if (!ParseAccent(tag.substr(10), c)) return;
+        if (c == g_set.accent) {   // the live preview may have changed the look already: put it right
+            RebuildLook();
+            PanelRetheme();
+            return;
+        }
         g_set.accent = c;
         SaveAccent();
+        LookChanged();
+        return;
+    } else if (tag == L"zoomreset") {
+        if (g_set.zoom == 100) return;
+        g_set.zoom = 100;
+        SetInt(L"Zoom", 100);
         LookChanged();
         return;
     } else if (int z = arg(L"zoom:"); z >= 0 && z < (int)ZoomSteps().size()) {
@@ -1285,12 +1616,9 @@ void PanelAction(const std::wstring& tag) {
         DevicesChanged();
         return;
     } else if (int zs = arg(L"zoomstep:"); zs == 0 || zs == 2) {   // Ctrl + wheel: 0 = smaller, 2 = bigger
-        const auto& steps = ZoomSteps();
-        auto it = std::find(steps.begin(), steps.end(), g_set.zoom);
-        int i = it == steps.end() ? 2 : (int)(it - steps.begin());
-        i = std::max(0, std::min((int)steps.size() - 1, i + (zs == 2 ? 1 : -1)));
-        if (steps[i] == g_set.zoom) return;
-        g_set.zoom = steps[i];
+        int nz = ZoomStep(g_set.zoom, zs == 2 ? 1 : -1);
+        if (nz == g_set.zoom) return;
+        g_set.zoom = nz;
         SetInt(L"Zoom", g_set.zoom);
         LookChanged();
         return;
@@ -1340,6 +1668,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_set.Load();
     g_names = LoadSection(L"Names");
     g_hidden = LoadSection(L"Hidden");
+    LoadOrder();
     if (g_firstRun) SetInt(L"FirstRunDone", 1);
     // Theme and Accent always sit in [Juice], so Minibar's Apply to all finds them there (it adds a missing
     // key at the end of the file, which could be another section).
@@ -1375,7 +1704,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     ww.hInstance = inst;
     ww.lpszClassName = kWidgetClass;
     ww.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    ww.style = CS_DBLCLKS;
     RegisterClassExW(&ww);
     g_widget = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, kWidgetClass, L"Juice", WS_POPUP, 0, 0, 10, 10,
                                nullptr, nullptr, inst, nullptr);
@@ -1408,6 +1736,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         Log(L"Juice exited (poller still busy)");
         TerminateProcess(GetCurrentProcess(), 0);
     }
+    g_wcv.Free();   // its GDI+ picture must go before GDI+ does
     IconsShutdown();
     Log(L"Juice exited");
     if (mutex) {

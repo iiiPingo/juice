@@ -87,6 +87,8 @@ PanelModel BuildPanelModel();
 const Look& AppLook();
 int AppZoom();
 bool AppSmooth();
+bool AppReduced();
+void AppPreviewAccent(gfx::ARGB accent);   // shows an accent without saving it (the colour dialog)
 void PanelAction(const std::wstring& tag);                       // a switch, choice or button was used
 void PanelRename(const std::wstring& key, const std::wstring& name);   // empty name = the device's own name
 std::wstring PanelCurrentName(const std::wstring& key);
