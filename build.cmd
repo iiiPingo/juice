@@ -2,7 +2,9 @@
 rem Builds out\Juice.exe with Visual Studio (static runtime, nothing extra to install).
 setlocal
 cd /d "%~dp0"
-call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul
+set "VCVARS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
+call "%VCVARS%" >nul
 if errorlevel 1 exit /b 1
 if not exist out mkdir out
 rc /nologo /i res /fo out\juice.res res\juice.rc
