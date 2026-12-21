@@ -1,0 +1,36 @@
+name: tests
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        id: build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force test-logs | Out-Null
+          cmd /c build.cmd 2>&1 | Tee-Object test-logs/build.log
+          exit $LASTEXITCODE
+      - name: Tests
+        id: t_juice
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cmd /c tests\run.cmd 2>&1 | Tee-Object test-logs/juice.log
+          exit $LASTEXITCODE
+      - name: Upload test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: test-logs/
+          if-no-files-found: warn
