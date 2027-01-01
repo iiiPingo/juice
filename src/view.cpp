@@ -105,6 +105,8 @@ float TileHeight(const DevRow& r, bool names) { return TileBase(names) + (r.buds
 float PctWidth(const ui::Ui& u, const DevRow& r, float kitPx) { return std::max(u.Width(Pct(r.percent), kitPx, true), u.Width(L"100%", kitPx, true) * 0.9f); }
 }  // namespace
 
+float FullPctWidth(const ui::Ui& u) { return std::max(46 * u.s, u.Width(L"100%", 15, true) + 4 * u.s); }
+
 static void BodySize(const WidgetModel& m, float s, float& w, float& h) {
     // measured with the same fonts as the painting
     Image probe(2, 2);
@@ -259,7 +261,7 @@ void PaintWidget(Image& img, const WidgetModel& m, const Look& L, float s, const
             g.Fill(c, 10 * s, r.stale ? ui::AlphaMul(L.stale, .14f) : ui::AlphaMul(r.tone == Tone::Low ? L.low : r.tone == Tone::Warn ? L.warn : L.accent, .16f));
             float gs = 20 * s;
             Glyph(g, r.kind, r.stale ? L.stale : L.text, c.CX() - gs / 2, c.CY() - gs / 2, gs);
-            float pctW = 46 * s;
+            float pctW = FullPctWidth(u);   // one width for every row, so the bars end on one line
             RectF p{ tile.R() - 12 * s - pctW, tile.y, pctW, base };
             u.Text(Pct(r.percent), p, PctColor(L, r), 15, true, Align::Right);
             float bx0 = c.R() + 11 * s, bx1 = p.x - 8 * s;

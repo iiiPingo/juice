@@ -48,6 +48,8 @@ struct WidgetFx {
 // for the halo and the soft shadow.
 void WidgetSize(const WidgetModel& m, float scale, int& w, int& h);
 gfx::RectF WidgetBody(const WidgetModel& m, float scale);   // the pill / card itself inside the picture
+// The room the Full look keeps for a row's percentage: never less than "100%" needs.
+float FullPctWidth(const ui::Ui& u);
 // Paints the whole widget into img (sized by WidgetSize). Outside the body stays see-through.
 void PaintWidget(gfx::Image& img, const WidgetModel& m, const Look& L, float scale, const WidgetFx& fx, bool effects = true);
 // A small picture of one widget style for the Settings page (device level shown as "78%").

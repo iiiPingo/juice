@@ -118,6 +118,14 @@ int main() {
               "widget style values");
     }
 
+    // ---- the Full look has room for "100%" (1.7.0 showed "100...") ----
+    for (float scale : { 1.f, 1.25f, 1.5f, 2.f }) {
+        Image probe(2, 2);
+        Paint p(probe);
+        ui::Ui u{ p, o, scale };
+        CHECK(FullPctWidth(u) >= u.Width(L"100%", 15, true) + 3.9f * scale, "100%% fits at %.2f", scale);
+    }
+
     // ---- focus outline only after the keyboard ----
     {
         KeyMode k;
